@@ -2,7 +2,9 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$version = '1.1.0'
+$versionLine = Get-Content (Join-Path $PSScriptRoot 'main.py') | Where-Object { $_ -match "^VERSION\s*=\s*'([^']+)'\s*$" } | Select-Object -First 1
+if (-not $versionLine -or $versionLine -notmatch "^VERSION\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)'\s*$") { throw 'Cannot determine version from main.py.' }
+$version = $Matches[1]
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $icon = Join-Path $PSScriptRoot 'assets\icons\rakstoolkit.ico'
 if (-not (Test-Path $python)) { throw 'Missing .venv\Scripts\python.exe. Create the virtual environment and install requirements first.' }
