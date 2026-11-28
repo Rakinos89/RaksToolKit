@@ -13,7 +13,7 @@ import psutil
 
 from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
-from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent
+from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
 from modules.disk_health import disk_health_snapshot
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
@@ -57,11 +57,13 @@ class RaksToolKit(ctk.CTk):
         primary, hover = ACCENTS.get(self.accent_color, ACCENTS[DEFAULT_ACCENT])
         ctk.ThemeManager.theme['CTkButton']['fg_color'] = primary
         ctk.ThemeManager.theme['CTkButton']['hover_color'] = hover
+        ctk.ThemeManager.theme['CTkButton']['text_color'] = accent_text_color(self.accent_color)
         ctk.ThemeManager.theme['CTkCheckBox']['fg_color'] = primary
         ctk.ThemeManager.theme['CTkCheckBox']['hover_color'] = hover
         ctk.ThemeManager.theme['CTkRadioButton']['fg_color'] = primary
         ctk.ThemeManager.theme['CTkRadioButton']['hover_color'] = hover
         ctk.ThemeManager.theme['CTkProgressBar']['progress_color'] = primary
+        ctk.ThemeManager.theme['CTkOptionMenu']['text_color'] = accent_text_color(self.accent_color)
         ctk.ThemeManager.theme['CTkOptionMenu']['fg_color'] = primary
         ctk.ThemeManager.theme['CTkOptionMenu']['button_color'] = primary
         ctk.ThemeManager.theme['CTkOptionMenu']['button_hover_color'] = hover
@@ -155,17 +157,20 @@ class RaksToolKit(ctk.CTk):
                         widget.configure(selected_color=primary, selected_hover_color=hover,
                                          unselected_color='#454545', unselected_hover_color='#555555')
                     elif isinstance(widget, ctk.CTkButton):
-                        widget.configure(fg_color=primary, hover_color=hover)
+                        widget.configure(fg_color=primary, hover_color=hover,
+                                         text_color=accent_text_color(self.accent_color))
                     elif isinstance(widget, ctk.CTkSwitch):
                         widget.configure(fg_color='#555555', progress_color=primary,
                                          button_color='#E5E5E5', button_hover_color='#FFFFFF')
                     elif isinstance(widget, (ctk.CTkCheckBox, ctk.CTkRadioButton)):
                         widget.configure(fg_color=primary, hover_color=hover)
+                        if isinstance(widget, ctk.CTkCheckBox):
+                            widget.configure(checkmark_color=accent_text_color(self.accent_color))
                     elif isinstance(widget, ctk.CTkProgressBar):
                         widget.configure(progress_color=primary)
                     elif isinstance(widget, ctk.CTkOptionMenu):
                         widget.configure(fg_color=primary, button_color=primary,
-                                         button_hover_color=hover)
+                                         button_hover_color=hover, text_color=accent_text_color(self.accent_color))
                 except (TclError, ValueError):
                     pass  # A widget may be in the process of being destroyed.
                 walk(widget)
@@ -188,11 +193,13 @@ class RaksToolKit(ctk.CTk):
             self.accent_color = previous
             return
         self.accent_color = name
+        ctk.ThemeManager.theme['CTkButton']['text_color'] = accent_text_color(name)
         primary, hover = ACCENTS.get(name, ACCENTS[DEFAULT_ACCENT])
         for widget_type in ('CTkButton', 'CTkCheckBox', 'CTkRadioButton'):
             ctk.ThemeManager.theme[widget_type]['fg_color'] = primary
             ctk.ThemeManager.theme[widget_type]['hover_color'] = hover
         ctk.ThemeManager.theme['CTkProgressBar']['progress_color'] = primary
+        ctk.ThemeManager.theme['CTkOptionMenu']['text_color'] = accent_text_color(self.accent_color)
         ctk.ThemeManager.theme['CTkOptionMenu']['fg_color'] = primary
         ctk.ThemeManager.theme['CTkOptionMenu']['button_color'] = primary
         ctk.ThemeManager.theme['CTkOptionMenu']['button_hover_color'] = hover
@@ -369,11 +376,12 @@ class RaksToolKit(ctk.CTk):
         palette = ctk.CTkFrame(self.content, fg_color='transparent')
         self.accent_palette_buttons = {}
         palette.pack(pady=(0, 7))
-        for name, (primary, hover) in ACCENTS.items():
+        for index, (name, (primary, hover)) in enumerate(ACCENTS.items()):
             button = ctk.CTkButton(palette, text=('✓ ' if name == self.accent_color else '') + name,
-                                   width=104, height=36, fg_color=primary, hover_color=hover,
+                                   width=120, height=36, fg_color=primary, hover_color=hover,
+                                   text_color=accent_text_color(name),
                                    command=lambda selected=name: self.change_accent(selected))
-            button.pack(side='left', padx=4)
+            button.grid(row=index // 5, column=index % 5, padx=4, pady=4)
             self.accent_palette_buttons[name] = button
         ctk.CTkLabel(self.content,text=f'RaksToolKit version {VERSION}').pack(pady=12)
         ctk.CTkLabel(self.content,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
@@ -716,6 +724,7 @@ class RaksToolKit(ctk.CTk):
             button.configure(
                 fg_color=primary if active else '#454545',
                 hover_color=hover if active else '#555555',
+                text_color=accent_text_color(self.accent_color) if active else '#FFFFFF',
             )
 
     def show_maintenance_tab(self, tab):

@@ -44,3 +44,16 @@ class AccentSettingsTests(unittest.TestCase):
     def test_corrupt_json_defaults(self):
         self.settings.write_text('invalid')
         self.assertEqual(appearance.load_accent(), 'Green')
+
+    def test_all_ten_accents_round_trip(self):
+        self.assertEqual(len(appearance.ACCENTS), 10)
+        for name in appearance.ACCENTS:
+            with self.subTest(name=name):
+                appearance.save_accent(name)
+                self.assertEqual(appearance.load_accent(), name)
+
+    def test_accent_foregrounds(self):
+        for name in appearance.ACCENTS:
+            with self.subTest(name=name):
+                expected = '#202020' if name in ('Sand Beige', 'Golden Amber') else '#FFFFFF'
+                self.assertEqual(appearance.accent_text_color(name), expected)
