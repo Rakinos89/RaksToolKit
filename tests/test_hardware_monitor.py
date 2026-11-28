@@ -20,6 +20,15 @@ class HardwareMonitorTests(unittest.TestCase):
         self.assertEqual(data['cpu_frequency_mhz'], 3200)
         self.assertEqual(data['memory_available_bytes'], 8000)
 
+    @patch.object(monitor.psutil, 'cpu_percent', side_effect=[14.0, 0.0, OSError()])
+    def test_cpu_sampling_is_independent_and_preserves_zero(self, sample):
+        self.assertEqual(monitor.system_snapshot()['cpu_percent'], 14.0)
+        self.assertEqual(monitor.system_snapshot()['cpu_percent'], 0.0)
+        self.assertIsNone(monitor.system_snapshot()['cpu_percent'])
+        self.assertEqual(sample.call_count, 3)
+        for call in sample.call_args_list:
+            self.assertGreaterEqual(call.kwargs['interval'], 0.1)
+
     @patch.object(monitor.psutil, 'cpu_freq', return_value=None)
     @patch.object(monitor.psutil, 'virtual_memory', side_effect=OSError)
     def test_missing_readings(self, *mocks):
@@ -45,3 +54,17 @@ class HardwareMonitorTests(unittest.TestCase):
         for value in (None, True, -1, float('nan'), float('inf'), '10'):
             self.assertIsNone(monitor._number(value))
         self.assertEqual(monitor._number(0), 0)
+
+    @patch.object(monitor, 'volume_snapshot', return_value=[])
+    @patch.object(monitor, 'system_snapshot', return_value={'cpu_percent': 10})
+    @patch.object(monitor, 'identity_snapshot', return_value={'cpu_name': 'Test'})
+    def test_dashboard_sampler_intervals(self, identity, system, volumes):
+        now = [0]
+        sampler = monitor.DashboardSampler(clock=lambda: now[0])
+        for stamp in (0, 1, 4, 5, 59, 60):
+            now[0] = stamp
+            self.assertEqual(sampler.snapshot(), ({'cpu_percent': 10}, []))
+        self.assertEqual(identity.call_count, 2)
+        self.assertEqual(system.call_count, 6)
+        self.assertEqual(volumes.call_count, 3)
+        system.assert_called_with({'cpu_name': 'Test'})

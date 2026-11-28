@@ -17,7 +17,7 @@ from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent
 from modules.disk_health import disk_health_snapshot
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
-from modules.hardware_monitor import system_snapshot, volume_snapshot
+from modules.hardware_monitor import DashboardSampler
 from modules.hardware_format import format_system, format_volume, format_percent
 from modules.gaming import gpu_info, game_processes, power_plans, activate_power_plan, tcp_latency
 from modules.cleanup import locations, scan, clean
@@ -89,6 +89,7 @@ class RaksToolKit(ctk.CTk):
         self.power_plan_buttons = []
         self.last_gaming_refresh = 0
         self.dashboard_busy = False
+        self.dashboard_sampler = DashboardSampler()
         self.hardware_history = HardwareHistory()
         self.storage_busy = False
         self.network_refreshing = False
@@ -623,7 +624,8 @@ class RaksToolKit(ctk.CTk):
 
     def dashboard_worker(self):
         try:
-            self.events.put(('dashboard_result', system_snapshot(), volume_snapshot(), None))
+            system, volumes = self.dashboard_sampler.snapshot()
+            self.events.put(('dashboard_result', system, volumes, None))
         except Exception as exc:
             self.events.put(('dashboard_result', {}, [], str(exc)))
 
