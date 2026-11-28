@@ -18,8 +18,13 @@ def _number(value):
     return None
 
 
+CPU_SAMPLE_INTERVAL = 0.25
+
+
 def system_snapshot():
     """Return numeric readings in bytes, MHz and percent, without UI formatting."""
+    # Each dashboard refresh runs in a new worker thread. Use a self-contained
+    # sampling window instead of relying on per-thread psutil history.
     memory = _read(psutil.virtual_memory)
     frequency = _read(psutil.cpu_freq)
     return {
@@ -27,7 +32,7 @@ def system_snapshot():
         'os_name': _read(windows_name),
         'physical_cores': _number(_read(lambda: psutil.cpu_count(logical=False))),
         'logical_cores': _number(_read(psutil.cpu_count)),
-        'cpu_percent': _number(_read(lambda: psutil.cpu_percent(interval=None))),
+        'cpu_percent': _number(_read(lambda: psutil.cpu_percent(interval=CPU_SAMPLE_INTERVAL))),
         'cpu_frequency_mhz': _number(getattr(frequency, 'current', None)),
         'memory_total_bytes': _number(getattr(memory, 'total', None)),
         'memory_available_bytes': _number(getattr(memory, 'available', None)),

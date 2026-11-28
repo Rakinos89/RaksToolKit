@@ -20,6 +20,15 @@ class HardwareMonitorTests(unittest.TestCase):
         self.assertEqual(data['cpu_frequency_mhz'], 3200)
         self.assertEqual(data['memory_available_bytes'], 8000)
 
+    @patch.object(monitor.psutil, 'cpu_percent', side_effect=[14.0, 0.0, OSError()])
+    def test_cpu_sampling_is_independent_and_preserves_zero(self, sample):
+        self.assertEqual(monitor.system_snapshot()['cpu_percent'], 14.0)
+        self.assertEqual(monitor.system_snapshot()['cpu_percent'], 0.0)
+        self.assertIsNone(monitor.system_snapshot()['cpu_percent'])
+        self.assertEqual(sample.call_count, 3)
+        for call in sample.call_args_list:
+            self.assertGreaterEqual(call.kwargs['interval'], 0.1)
+
     @patch.object(monitor.psutil, 'cpu_freq', return_value=None)
     @patch.object(monitor.psutil, 'virtual_memory', side_effect=OSError)
     def test_missing_readings(self, *mocks):
