@@ -20,10 +20,23 @@ See [Download and Run](#download-and-run-windows) for installation and security 
 
 ## Features
 
+The overview below includes features in the upcoming v1.2.0 development build. The latest stable download above remains v1.1.0.
+
 ### System Dashboard
 - Live CPU, RAM, and C: drive usage monitoring
-- CPU model and core counts, total memory, and Windows version
+- CPU model, physical and logical core counts, CPU frequency, total and available memory, and Windows version
+- Rolling 60-second graphs for CPU utilization, RAM usage, and C: drive capacity usage
+- Mounted storage volume overview with filesystem, used and free capacity, and usage bars
+- Improved CPU sampling and optimized monitoring refresh intervals
 - Privacy-aware display of the computer name
+
+### Storage & Disk Health (v1.2.0)
+- Read-only physical drive detection, model, capacity, media type, and connection type
+- Reported health and operational status
+- Temperature, reported maximum temperature, wear, power-on hours, and read/write error counters where available
+- Manual refresh and graceful handling of missing metrics or insufficient permissions
+- Extended reliability metrics may require administrator privileges and depend on the drive, controller, and driver
+- Reported health is not a guarantee against drive failure
 
 ### Windows Maintenance
 - DISM RestoreHealth and System File Checker (SFC)
@@ -69,9 +82,12 @@ See [Download and Run](#download-and-run-windows) for installation and security 
 - Task results and error reporting
 - AppData storage under the RaksToolKit application name, with migration of supported older WinToolKit data
 
-### Interface Improvements
+### Appearance & Interface
 - More consistent button appearance when navigating between pages and maintenance tabs
 - Clearer software update selection and completion feedback
+- Ten selectable accent colors with persistent preferences
+- Accent-aware live graphs and interface controls
+- Updated default window geometry (900 × 1100); smaller-display compatibility is still being reviewed
 
 ## Requirements
 - Windows 10 or Windows 11 (64-bit)
@@ -80,11 +96,13 @@ See [Download and Run](#download-and-run-windows) for installation and security 
 - AMD GPU metrics require compatible AMD hardware, drivers, and ADLX support; unsupported metrics may show as unavailable
 - Software Updates requires Windows Package Manager (`winget`) for update checks and installations
 
-Some maintenance and update operations require administrator privileges.
+Some maintenance and update operations require administrator privileges. Extended disk reliability metrics may also require elevation. Missing hardware metrics are displayed as unavailable rather than assumed to be zero.
 
 ## Screenshots
 
-Screenshots of RaksToolKit v1.1.0.
+Screenshots of RaksToolKit v1.1.0. Updated v1.2.0 screenshots will be added before release.
+
+<!-- TODO: Add the Storage screenshot after saving it in assets/screenshots. -->
 
 ### Dashboard
 ![RaksToolKit Dashboard](assets/screenshots/rakstoolkit_dashboard.png)
@@ -177,7 +195,7 @@ Some tests involving Windows symbolic links may be skipped when the required per
 | Pre-v1.0 | Documentation, license, automated testing, reliability and UI improvements | Complete |
 | v1.0.0 | Stable release, RaksToolKit branding, and final packaging | Released |
 | v1.1.0 | AMD GPU monitoring, Network overview, Software Updates, and UI improvements | Released |
-| v1.2.0 | AMD GPU hardware validation, expanded hardware monitoring, and disk health monitoring | In development |
+| v1.2.0 | Expanded hardware monitoring, disk health, live graphs, ten accent colors, CPU sampling fixes, and build version automation | Release testing |
 
 ## Building a Windows Release
 
@@ -189,7 +207,7 @@ From the repository root, on Windows with a configured `.venv` and PyInstaller i
 
 The script uses PyInstaller from the virtual environment, bundles the application icon, builds the executable, and writes the portable ZIP and a SHA-256 checksum into `dist`. It does not upload or publish a GitHub release. The icon must exist at `assets/icons/rakstoolkit.ico`.
 
-**Before publishing a new version**, update the application version and the version variable in `build.ps1`, build the ZIP, and test the extracted portable application on Windows.
+**Before publishing a new version**, update the application version (the build script derives the ZIP version from it), build the ZIP, and test the extracted portable application on Windows.
 
 ## Technology Stack
 - **Python:** Application logic
@@ -204,9 +222,11 @@ The script uses PyInstaller from the virtual environment, bundles the applicatio
 
 **Latest published stable version: v1.1.0**
 
-**Next release: v1.2.0 (in development)**
+**Next release: v1.2.0 (release testing)**
 
-RaksToolKit is under active development. Version 1.2.0 will focus on AMD GPU hardware validation, expanded hardware monitoring, and disk health monitoring.
+RaksToolKit is under active development. Version 1.2.0 introduces expanded hardware monitoring, physical disk health, rolling live graphs, additional accent colors, and monitoring reliability and performance improvements.
+
+The latest recorded automated test run completed with 113 passing tests, two permission-related skips, and no failures. The development portable build has been generated; external AMD CPU testing and final release checks are pending.
 
 AMD GPU monitoring has passed automated tests but still requires validation on physical AMD graphics hardware. Monitoring capabilities may vary depending on hardware and driver support.
 
