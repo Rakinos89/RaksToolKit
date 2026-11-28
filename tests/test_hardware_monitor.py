@@ -54,3 +54,17 @@ class HardwareMonitorTests(unittest.TestCase):
         for value in (None, True, -1, float('nan'), float('inf'), '10'):
             self.assertIsNone(monitor._number(value))
         self.assertEqual(monitor._number(0), 0)
+
+    @patch.object(monitor, 'volume_snapshot', return_value=[])
+    @patch.object(monitor, 'system_snapshot', return_value={'cpu_percent': 10})
+    @patch.object(monitor, 'identity_snapshot', return_value={'cpu_name': 'Test'})
+    def test_dashboard_sampler_intervals(self, identity, system, volumes):
+        now = [0]
+        sampler = monitor.DashboardSampler(clock=lambda: now[0])
+        for stamp in (0, 1, 4, 5, 59, 60):
+            now[0] = stamp
+            self.assertEqual(sampler.snapshot(), ({'cpu_percent': 10}, []))
+        self.assertEqual(identity.call_count, 2)
+        self.assertEqual(system.call_count, 6)
+        self.assertEqual(volumes.call_count, 3)
+        system.assert_called_with({'cpu_name': 'Test'})
