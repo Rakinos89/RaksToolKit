@@ -100,12 +100,15 @@ Some maintenance and update operations require administrator privileges. Extende
 
 ## Screenshots
 
-Screenshots of RaksToolKit v1.1.0. Updated v1.2.0 screenshots will be added before release.
+Screenshots of RaksToolKit v1.2.0.
 
 <!-- TODO: Add the Storage screenshot after saving it in assets/screenshots. -->
 
 ### Dashboard
 ![RaksToolKit Dashboard](assets/screenshots/rakstoolkit_dashboard.png)
+
+### Storage
+![Storage and Disk Health](assets/screenshots/rakstoolkit_storage.png)
 
 ### Maintenance
 
