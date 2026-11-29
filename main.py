@@ -47,7 +47,7 @@ class RaksToolKit(ctk.CTk):
                 self.iconbitmap(str(icon_path))
             except (OSError, TclError):
                 pass  # Keep the application usable if Windows rejects the icon.
-        self.geometry("900x1100")
+        self.geometry("600x900")
         self.minsize(900, 600)
         self.admin = is_admin()
         self.privacy_mode = load_privacy()
