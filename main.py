@@ -23,7 +23,7 @@ from modules.gaming import gpu_info, game_processes, power_plans, activate_power
 from modules.cleanup import locations, scan, clean
 from modules.network import flush_dns
 from modules.network_overview import get_network_overview
-from modules.software_updates import check_updates, upgrade_all, upgrade_package, parse_upgrade_table
+from modules.software_updates import check_updates, upgrade_all, upgrade_package, parse_upgrade_table, source_agreements_required
 from modules.system import REPAIR_COMMANDS, is_admin, relaunch_as_admin
 
 VERSION = '1.2.0-dev'
@@ -933,7 +933,7 @@ class RaksToolKit(ctk.CTk):
         except Exception as exc:
             self.events.put(('error', task, str(exc)))
 
-    def start_update_check(self):
+    def start_update_check(self, *, accept_source_agreements=False):
         if self.running_task:
             return
         task = 'Check for Updates'
@@ -944,16 +944,20 @@ class RaksToolKit(ctk.CTk):
         self.selected_update_ids.clear()
         self.render_available_updates()
         self.append_log('\n--- Checking available updates (winget upgrade) ---')
-        threading.Thread(target=self.update_check_worker, daemon=True).start()
+        threading.Thread(target=self.update_check_worker, kwargs={'accept_source_agreements': True} if accept_source_agreements else {}, daemon=True).start()
 
-    def update_check_worker(self):
+    def update_check_worker(self, *, accept_source_agreements=False):
         task = 'Check for Updates'
         try:
             captured = []
             def receive(line):
                 captured.append(line)
                 self.events.put(('line', line))
-            code = check_updates(receive)
+            code = (check_updates(receive, accept_source_agreements=True)
+                    if accept_source_agreements else check_updates(receive))
+            if source_agreements_required(code) and not accept_source_agreements:
+                self.events.put(('winget_source_consent',))
+                return
             self.events.put(('updates_result', code, parse_upgrade_table(captured)))
             self.events.put(('done', task, code))
         except Exception as exc:
@@ -1075,6 +1079,21 @@ class RaksToolKit(ctk.CTk):
                             self.render_network_overview(data)
                 elif event[0] == 'line':
                     self.append_log(event[1])
+                elif event[0] == 'winget_source_consent':
+                    self.running_task = None
+                    self.set_maintenance_status('WinGet source agreements required.', '#e0b66a')
+                    self.update_task_buttons()
+                    if messagebox.askyesno(
+                            'WinGet source agreements',
+                            'WinGet requires acceptance of its source agreements.\n\n'
+                            'Review the agreements in the maintenance output. The Microsoft Store '
+                            'terms are available at https://aka.ms/microsoft-store-terms-of-transaction. '
+                            'The Store source sends your two-letter geographic region to its service.\n\n'
+                            'Accept the WinGet source agreements and retry checking for updates?'):
+                        self.start_update_check(accept_source_agreements=True)
+                    else:
+                        self.append_log('Source agreements not accepted. Update check cancelled.')
+                        self.set_maintenance_status('Update check cancelled.', 'gray70')
                 elif event[0] == 'updates_result':
                     _, code, parsed = event
                     self.available_updates = parsed if code == 0 else None
@@ -1093,6 +1112,8 @@ class RaksToolKit(ctk.CTk):
                         f'{task}: completed successfully.' if code == 0 else f'{task}: failed (exit code {code}).',
                         '#70c080' if code == 0 else '#f08080')
                     self.running_task = None
+                    if source_agreements_required(code) and task in ('Check for Updates', 'Update All'):
+                        self.append_log('WinGet source agreements required. Run Check for Updates to review and accept them.')
                     self.update_task_buttons()
                 elif event[0] == 'selected_upgrades_done':
                     _, total, failures = event

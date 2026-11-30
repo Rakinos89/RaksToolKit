@@ -26,9 +26,19 @@ def _run_winget(arguments, on_line):
         return process.wait()
 
 
-def check_updates(on_line):
+SOURCE_AGREEMENTS_REQUIRED = 0x8A150046
+
+
+def source_agreements_required(code):
+    return (code & 0xFFFFFFFF) == SOURCE_AGREEMENTS_REQUIRED
+
+
+def check_updates(on_line, *, accept_source_agreements=False):
     """List upgrades without installing them."""
-    return _run_winget(['upgrade', '--disable-interactivity'], on_line)
+    arguments = ['upgrade', '--disable-interactivity']
+    if accept_source_agreements:
+        arguments.append('--accept-source-agreements')
+    return _run_winget(arguments, on_line)
 
 
 def upgrade_all(on_line):
