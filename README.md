@@ -7,11 +7,11 @@ RaksToolKit is an open-source Windows desktop application that brings practical 
 
 ## Download for Windows
 
-**Latest stable release: v1.1.0**
+**Latest stable release: v1.2.0**
 
-**[Download RaksToolKit v1.1.0 for Windows x64](https://github.com/Rakinos89/RaksToolKit/releases/tag/v1.1.0)**
+**[Download RaksToolKit v1.2.0 for Windows x64](https://github.com/Rakinos89/RaksToolKit/releases/tag/v1.2.0)**
 
-Under **Assets**, download `RaksToolKit-v1.1.0-Windows-x64.zip`, extract the entire archive, and run `RaksToolKit.exe` from the extracted `RaksToolKit` folder. Keep the `_internal` folder beside the executable.
+Under **Assets**, download `RaksToolKit-v1.2.0-Windows-x64.zip`, extract the entire archive, and run `RaksToolKit.exe` from the extracted `RaksToolKit` folder. Keep the `_internal` folder beside the executable.
 
 **No separate Python installation or IDE required.**
 
@@ -20,7 +20,7 @@ See [Download and Run](#download-and-run-windows) for installation and security 
 
 ## Features
 
-The overview below includes features in the upcoming v1.2.0 development build. The latest stable download above remains v1.1.0.
+The overview below describes the features available in RaksToolKit v1.2.0.
 
 ### System Dashboard
 - Live CPU, RAM, and C: drive usage monitoring
@@ -208,7 +208,7 @@ Some tests involving Windows symbolic links may be skipped when the required per
 | Pre-v1.0 | Documentation, license, automated testing, reliability and UI improvements | Complete |
 | v1.0.0 | Stable release, RaksToolKit branding, and final packaging | Released |
 | v1.1.0 | AMD GPU monitoring, Network overview, Software Updates, and UI improvements | Released |
-| v1.2.0 | Expanded hardware monitoring, disk health, live graphs, ten accent colors, CPU sampling fixes, build version automation, and integrated self-updater | Release testing |
+| v1.2.0 | Expanded hardware monitoring, disk health, live graphs, ten accent colors, CPU sampling fixes, build version automation, and integrated self-updater | Released |
 
 ## Building a Windows Release
 
@@ -233,13 +233,13 @@ The script uses PyInstaller from the virtual environment, bundles the applicatio
 
 ## Project Status
 
-**Latest published stable version: v1.1.0**
+**Latest published stable version: v1.2.0**
 
-**Next release: v1.2.0 (release testing)**
+**Release status: Stable**
 
 RaksToolKit is under active development. Version 1.2.0 introduces expanded hardware monitoring, physical disk health, rolling live graphs, additional accent colors, monitoring reliability and performance improvements, and an integrated self-updater.
 
-The latest recorded automated test run completed with 181 passing tests, two permission-related skips, and no failures (183 tests total). An isolated end-to-end UI update from v1.2.0 to a v1.2.1 test target succeeded, including application restart, executable replacement, backup verification, and byte-for-byte preservation of settings. The updated application also correctly recognized that its installed version was newer than the published v1.1.0 release. Final production packaging and release checks are pending.
+The latest recorded automated test run completed with 181 passing tests, two permission-related skips, and no failures (183 tests total). An isolated end-to-end UI update from v1.2.0 to a v1.2.1 test target succeeded, including application restart, executable replacement, backup verification, and byte-for-byte preservation of settings. The updated application also correctly recognized that its installed version was newer than the published v1.1.0 release. Final production packaging, SHA-256 checksum verification, and portable application testing completed successfully.
 
 AMD GPU monitoring has passed automated tests but still requires validation on physical AMD graphics hardware. Monitoring capabilities may vary depending on hardware and driver support.
 
