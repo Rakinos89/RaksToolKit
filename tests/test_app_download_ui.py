@@ -123,8 +123,58 @@ class AppInstallEligibilityTests(unittest.TestCase):
         (self.installed / 'notes.txt').touch()
         self.assertIsNotNone(self.app.app_install_blocker())
 
+    @patch('main.messagebox.askyesno', return_value=True)
+    @patch('main.launch_updater')
+    def test_install_ready(self, launch, confirm):
+        self.app.destroy = Mock()
+        RaksToolKit.start_app_install(self.app)
+        launch.assert_called_once_with(self.staged, self.installed)
+        self.app.destroy.assert_called_once()
+        self.assertTrue(self.staged.exists())
+
+    @patch('main.messagebox.askyesno', return_value=False)
+    @patch('main.launch_updater')
+    def test_install_declined(self, launch, confirm):
+        self.app.destroy = Mock()
+        RaksToolKit.start_app_install(self.app)
+        launch.assert_not_called()
+        self.app.destroy.assert_not_called()
+
+    @patch('main.messagebox.askyesno', return_value=True)
+    @patch('main.messagebox.showerror')
+    @patch('main.launch_updater', side_effect=RuntimeError('timeout'))
+    def test_install_failure(self, launch, error, confirm):
+        self.app.destroy = Mock()
+        self.app.render_app_update_status = Mock()
+        self.app.display_text = str
+        RaksToolKit.start_app_install(self.app)
+        self.app.destroy.assert_not_called()
+        error.assert_called_once()
+        self.assertTrue(self.staged.exists())
+
     @patch('main.messagebox.showinfo')
-    def test_preview_only(self, info):
-        RaksToolKit.preview_app_install(self.app)
+    @patch('main.messagebox.askyesno')
+    @patch('main.launch_updater')
+    def test_install_rechecks_busy(self, launch, confirm, info):
+        def accept(*args):
+            self.app.running_task = 'SFC Scan'
+            return True
+        confirm.side_effect = accept
+        RaksToolKit.start_app_install(self.app)
+        launch.assert_not_called()
         info.assert_called_once()
+
+    @patch('main.messagebox.showwarning')
+    @patch('main.messagebox.showerror')
+    @patch('main.messagebox.askyesno', return_value=True)
+    def test_uncertain_worker_retains_stage(self, confirm, error, warning):
+        from modules.update_handover import UpdaterStopUnconfirmed
+        self.app.destroy = Mock()
+        self.app.render_app_update_status = Mock()
+        self.app.display_text = str
+        with patch('main.launch_updater', side_effect=UpdaterStopUnconfirmed('unknown')):
+            RaksToolKit.start_app_install(self.app)
+        self.app.destroy.assert_not_called()
+        self.assertIsNotNone(self.app.app_install_blocker())
+        self.assertFalse(RaksToolKit.discard_app_stage(self.app))
         self.assertTrue(self.staged.exists())

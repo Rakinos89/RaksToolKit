@@ -15,6 +15,10 @@ class Handover:
     control: Path
 
 
+class UpdaterStopUnconfirmed(RuntimeError):
+    """The worker may still be running; retain all update files."""
+
+
 def launch_updater(staged, installed, *, timeout=20.0, popen=subprocess.Popen):
     """Return only after the worker signals readiness. Caller must exit promptly.
 
@@ -69,7 +73,7 @@ def launch_updater(staged, installed, *, timeout=20.0, popen=subprocess.Popen):
                 process.kill()
                 process.wait(timeout=5)
             except Exception as stop_error:
-                raise RuntimeError(f'Cannot confirm updater stopped; keep application open. Logs: {root}') from stop_error
+                raise UpdaterStopUnconfirmed(f'Cannot confirm updater stopped; keep application open. Logs: {root}') from stop_error
         # Preserve diagnostics, including worker.log, on failure.
         if isinstance(exc, Exception):
             raise RuntimeError(f'{exc}. Logs: {root}') from exc
