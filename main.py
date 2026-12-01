@@ -11,6 +11,7 @@ from tkinter import TclError, messagebox
 import customtkinter as ctk
 import psutil
 
+from modules.app_updater import fetch_latest_release, version_key
 from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
@@ -94,6 +95,9 @@ class RaksToolKit(ctk.CTk):
         self.storage_busy = False
         self.network_refreshing = False
         self.network_snapshot = None
+        self.app_update_busy = False
+        self.app_update_version = 'Not checked'
+        self.app_update_status = ('Check for the latest stable release.', 'gray70')
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
@@ -365,16 +369,18 @@ class RaksToolKit(ctk.CTk):
         self.network_status_label.configure(text='Network information refreshed.')
 
     def build_settings(self):
-        ctk.CTkLabel(self.content, text='Privacy & Preferences', font=('Segoe UI',19,'bold')).pack(pady=(8,15))
-        switch=ctk.CTkSwitch(self.content,text='Privacy Mode',command=self.change_privacy_mode)
+        scroll = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        scroll.pack(fill='both', expand=True, padx=12, pady=(0, 10))
+        ctk.CTkLabel(scroll, text='Privacy & Preferences', font=('Segoe UI',19,'bold')).pack(pady=(8,15))
+        switch=ctk.CTkSwitch(scroll,text='Privacy Mode',command=self.change_privacy_mode)
         switch.pack(pady=12)
         self.privacy_switch=switch
         if self.privacy_mode: switch.select()
-        ctk.CTkLabel(self.content,text='Hide the computer name, Windows username, and IPv4 addresses in displayed information.',wraplength=600).pack(pady=8)
-        ctk.CTkLabel(self.content,text='This does not erase existing logs, hide other applications, or guarantee that every identifier is masked.',wraplength=600,text_color='gray70').pack(pady=8)
-        ctk.CTkLabel(self.content, text='Appearance', font=('Segoe UI', 19, 'bold')).pack(pady=(18, 6))
-        ctk.CTkLabel(self.content, text='Accent color (applies immediately and is saved)').pack(pady=(0, 7))
-        palette = ctk.CTkFrame(self.content, fg_color='transparent')
+        ctk.CTkLabel(scroll,text='Hide the computer name, Windows username, and IPv4 addresses in displayed information.',wraplength=600).pack(pady=8)
+        ctk.CTkLabel(scroll,text='This does not erase existing logs, hide other applications, or guarantee that every identifier is masked.',wraplength=600,text_color='gray70').pack(pady=8)
+        ctk.CTkLabel(scroll, text='Appearance', font=('Segoe UI', 19, 'bold')).pack(pady=(18, 6))
+        ctk.CTkLabel(scroll, text='Accent color (applies immediately and is saved)').pack(pady=(0, 7))
+        palette = ctk.CTkFrame(scroll, fg_color='transparent')
         self.accent_palette_buttons = {}
         palette.pack(pady=(0, 7))
         for index, (name, (primary, hover)) in enumerate(ACCENTS.items()):
@@ -384,8 +390,61 @@ class RaksToolKit(ctk.CTk):
                                    command=lambda selected=name: self.change_accent(selected))
             button.grid(row=index // 5, column=index % 5, padx=4, pady=4)
             self.accent_palette_buttons[name] = button
-        ctk.CTkLabel(self.content,text=f'RaksToolKit version {VERSION}').pack(pady=12)
-        ctk.CTkLabel(self.content,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
+        ctk.CTkLabel(scroll, text='RaksToolKit Updates', font=('Segoe UI', 19, 'bold')).pack(pady=(18, 8))
+        ctk.CTkLabel(scroll, text=f'Installed version: v{VERSION}').pack(pady=3)
+        self.app_update_version_label = ctk.CTkLabel(scroll, text='')
+        self.app_update_version_label.pack(pady=3)
+        self.app_update_button = ctk.CTkButton(scroll, text='Check for Updates',
+                                              command=self.start_app_update_check)
+        self.app_update_button.pack(pady=8)
+        self.app_update_status_label = ctk.CTkLabel(scroll, text='', wraplength=420)
+        self.app_update_status_label.pack(pady=5)
+        ctk.CTkLabel(scroll, text='Stable releases from the official GitHub repository.\nThis check does not install updates.',
+                     text_color='gray70', wraplength=420).pack(pady=5)
+        self.render_app_update_status()
+        ctk.CTkLabel(scroll,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
+
+    def render_app_update_status(self):
+        if self.current_page != 'Settings':
+            return
+        self.app_update_version_label.configure(text=f'Latest stable version: {self.app_update_version}')
+        self.app_update_status_label.configure(text=self.app_update_status[0],
+                                               text_color=self.app_update_status[1])
+        self.app_update_button.configure(state='disabled' if self.app_update_busy else 'normal')
+
+    def start_app_update_check(self):
+        if self.app_update_busy:
+            return
+        self.app_update_busy = True
+        self.app_update_version = 'Checking...'
+        self.app_update_status = ('Checking GitHub for updates...', '#e0b66a')
+        self.render_app_update_status()
+        threading.Thread(target=self.app_update_worker, daemon=True).start()
+
+    def app_update_worker(self):
+        try:
+            release = fetch_latest_release()
+            self.events.put(('app_update_result', release, None))
+        except Exception as exc:
+            self.events.put(('app_update_result', None, str(exc)))
+
+    def finish_app_update_check(self, release, error):
+        self.app_update_busy = False
+        if error is not None or release is None:
+            self.app_update_version = 'Unavailable'
+            self.app_update_status = ('Unable to check for updates. Please try again.', '#f08080')
+        else:
+            self.app_update_version = release.version
+            if release.is_newer_than(VERSION):
+                message = 'A newer stable version is available.'
+                if not release.archive_url or not release.checksum_url:
+                    message += ' Automatic installation assets are incomplete.'
+                self.app_update_status = (message, '#e0b66a')
+            elif version_key(release.version) == version_key(VERSION):
+                self.app_update_status = ('Latest version installed.', '#70c080')
+            else:
+                self.app_update_status = ('You are running a newer version than the latest stable release.', '#70c080')
+        self.render_app_update_status()
 
     def change_privacy_mode(self):
         enabled=bool(self.privacy_switch.get())
@@ -1059,7 +1118,9 @@ class RaksToolKit(ctk.CTk):
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] == 'dashboard_result':
+                if event[0] == 'app_update_result':
+                    self.finish_app_update_check(event[1], event[2])
+                elif event[0] == 'dashboard_result':
                     _, system, volumes, error = event
                     self.dashboard_busy = False
                     self.render_dashboard(system, volumes, error)
