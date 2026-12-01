@@ -2,6 +2,8 @@
 import os
 import platform
 import queue
+import shutil
+import time
 import sys
 from pathlib import Path
 import subprocess
@@ -12,6 +14,7 @@ import customtkinter as ctk
 import psutil
 
 from modules.app_updater import fetch_latest_release, version_key
+from modules.update_download import download_update
 from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
@@ -96,6 +99,11 @@ class RaksToolKit(ctk.CTk):
         self.network_refreshing = False
         self.network_snapshot = None
         self.app_update_busy = False
+        self.app_update_release = None
+        self.app_download_busy = False
+        self.app_download_progress = (0, None)
+        self.app_download_complete = False
+        self.protocol('WM_DELETE_WINDOW', self.close_app)
         self.app_update_version = 'Not checked'
         self.app_update_status = ('Check for the latest stable release.', 'gray70')
         self.grid_columnconfigure(1, weight=1)
@@ -119,6 +127,8 @@ class RaksToolKit(ctk.CTk):
         self.after(100, self.process_events)
 
     def show_page(self, page):
+        if self.current_page == 'Settings' and hasattr(self, 'app_download_bar'):
+            self.app_download_bar.stop()
         self.current_page = page
         self.accent_palette_buttons = {}
         self.maintenance_tab_buttons = {}
@@ -397,9 +407,16 @@ class RaksToolKit(ctk.CTk):
         self.app_update_button = ctk.CTkButton(scroll, text='Check for Updates',
                                               command=self.start_app_update_check)
         self.app_update_button.pack(pady=8)
+        self.app_download_button = ctk.CTkButton(scroll, text='Download Update', command=self.start_app_download)
+        self.app_download_button.pack(pady=5)
+        self.app_download_bar = ctk.CTkProgressBar(scroll, width=260)
+        self.app_download_bar.pack(pady=5)
+        self.app_download_bar.set(0)
+        self.app_download_label = ctk.CTkLabel(scroll, text='')
+        self.app_download_label.pack(pady=3)
         self.app_update_status_label = ctk.CTkLabel(scroll, text='', wraplength=420)
         self.app_update_status_label.pack(pady=5)
-        ctk.CTkLabel(scroll, text='Stable releases from the official GitHub repository.\nThis check does not install updates.',
+        ctk.CTkLabel(scroll, text='Stable releases from the official GitHub repository.\nDownloads are verified but not installed in this version.',
                      text_color='gray70', wraplength=420).pack(pady=5)
         self.render_app_update_status()
         ctk.CTkLabel(scroll,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
@@ -410,11 +427,94 @@ class RaksToolKit(ctk.CTk):
         self.app_update_version_label.configure(text=f'Latest stable version: {self.app_update_version}')
         self.app_update_status_label.configure(text=self.app_update_status[0],
                                                text_color=self.app_update_status[1])
-        self.app_update_button.configure(state='disabled' if self.app_update_busy else 'normal')
+        busy = self.app_update_busy or self.app_download_busy
+        self.app_update_button.configure(state='disabled' if busy else 'normal')
+        self.app_download_button.configure(state='normal' if self.can_download_update() else 'disabled')
+        received, total = self.app_download_progress
+        bar = self.app_download_bar
+        if self.app_download_busy and total is None:
+            if bar.cget('mode') != 'indeterminate':
+                bar.configure(mode='indeterminate')
+                bar.start()
+        else:
+            bar.stop()
+            bar.configure(mode='determinate')
+            bar.set(1 if self.app_download_complete else min(1, received / total) if total else 0)
+        if self.app_download_complete:
+            detail = f'100% | {received / 1048576:.1f} MiB verified'
+        elif total:
+            detail = f'{received / total:.0%} | {received / 1048576:.1f} / {total / 1048576:.1f} MiB'
+        elif self.app_download_busy:
+            detail = f'{received / 1048576:.1f} MiB downloaded'
+        else:
+            detail = ''
+        self.app_download_label.configure(text=detail)
+
+    def can_download_update(self):
+        release = self.app_update_release
+        return bool(not self.app_update_busy and not self.app_download_busy
+                    and not self.app_download_complete and release
+                    and version_key(release.version)[-1] == 1
+                    and release.is_newer_than(VERSION)
+                    and release.archive_url and release.checksum_url)
+
+    def start_app_download(self):
+        if not self.can_download_update():
+            return
+        release = self.app_update_release
+        if not messagebox.askyesno('Download Update', f'Download and verify {release.version}? No files will be installed.'):
+            return
+        if not self.can_download_update() or release != self.app_update_release:
+            return
+        self.app_download_busy = True
+        self.app_download_progress = (0, None)
+        self.app_update_status = ('Downloading and verifying update...', '#e0b66a')
+        self.render_app_update_status()
+        try:
+            threading.Thread(target=self.app_download_worker, args=(release,), daemon=False).start()
+        except Exception as exc:
+            self.finish_app_download(None, str(exc))
+
+    def app_download_worker(self, release):
+        last = 0.0
+        def progress(received, total):
+            nonlocal last
+            now = time.monotonic()
+            if now - last >= 0.1 or received == total:
+                self.events.put(('app_download_progress', received, total))
+                last = now
+        try:
+            archive = download_update(release, VERSION, progress=progress)
+            try:
+                size = archive.stat().st_size
+            finally:
+                # Stage 3B is verification only; retain no executable archive.
+                shutil.rmtree(archive.parent)
+            self.events.put(('app_download_result', size, None))
+        except Exception as exc:
+            self.events.put(('app_download_result', None, str(exc)))
+
+    def finish_app_download(self, size, error):
+        self.app_download_busy = False
+        self.app_download_complete = error is None and size is not None
+        self.app_download_progress = (size, size) if self.app_download_complete else (0, None)
+        self.app_update_status = (
+            ('Update downloaded and verified successfully. Installation is not yet available. Test archive removed.', '#70c080')
+            if self.app_download_complete else ('Download or verification failed. Please try again.', '#f08080'))
+        self.render_app_update_status()
+
+    def close_app(self):
+        if self.app_download_busy:
+            messagebox.showinfo('Download in progress', 'Please wait for the update download to finish before closing.')
+            return
+        self.destroy()
 
     def start_app_update_check(self):
-        if self.app_update_busy:
+        if self.app_update_busy or self.app_download_busy:
             return
+        self.app_update_release = None
+        self.app_download_complete = False
+        self.app_download_progress = (0, None)
         self.app_update_busy = True
         self.app_update_version = 'Checking...'
         self.app_update_status = ('Checking GitHub for updates...', '#e0b66a')
@@ -434,6 +534,7 @@ class RaksToolKit(ctk.CTk):
             self.app_update_version = 'Unavailable'
             self.app_update_status = ('Unable to check for updates. Please try again.', '#f08080')
         else:
+            self.app_update_release = release
             self.app_update_version = release.version
             if release.is_newer_than(VERSION):
                 message = 'A newer stable version is available.'
@@ -1120,6 +1221,11 @@ class RaksToolKit(ctk.CTk):
                 event = self.events.get_nowait()
                 if event[0] == 'app_update_result':
                     self.finish_app_update_check(event[1], event[2])
+                elif event[0] == 'app_download_progress':
+                    self.app_download_progress = (event[1], event[2])
+                    self.render_app_update_status()
+                elif event[0] == 'app_download_result':
+                    self.finish_app_download(event[1], event[2])
                 elif event[0] == 'dashboard_result':
                     _, system, volumes, error = event
                     self.dashboard_busy = False
