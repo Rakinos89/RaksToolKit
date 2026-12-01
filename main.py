@@ -2,6 +2,8 @@
 import os
 import platform
 import queue
+import shutil
+import time
 import sys
 from pathlib import Path
 import subprocess
@@ -11,6 +13,10 @@ from tkinter import TclError, messagebox
 import customtkinter as ctk
 import psutil
 
+from modules.app_updater import fetch_latest_release, version_key
+from modules.update_download import download_update
+from modules.update_extract import stage_update
+from modules.update_handover import launch_updater, UpdaterStopUnconfirmed
 from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
@@ -94,6 +100,16 @@ class RaksToolKit(ctk.CTk):
         self.storage_busy = False
         self.network_refreshing = False
         self.network_snapshot = None
+        self.app_update_busy = False
+        self.app_update_release = None
+        self.app_download_busy = False
+        self.app_download_progress = (0, None)
+        self.app_download_complete = False
+        self.app_staged_path = None
+        self.app_handover_uncertain = False
+        self.protocol('WM_DELETE_WINDOW', self.close_app)
+        self.app_update_version = 'Not checked'
+        self.app_update_status = ('Check for the latest stable release.', 'gray70')
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
@@ -115,6 +131,8 @@ class RaksToolKit(ctk.CTk):
         self.after(100, self.process_events)
 
     def show_page(self, page):
+        if self.current_page == 'Settings' and hasattr(self, 'app_download_bar'):
+            self.app_download_bar.stop()
         self.current_page = page
         self.accent_palette_buttons = {}
         self.maintenance_tab_buttons = {}
@@ -365,16 +383,18 @@ class RaksToolKit(ctk.CTk):
         self.network_status_label.configure(text='Network information refreshed.')
 
     def build_settings(self):
-        ctk.CTkLabel(self.content, text='Privacy & Preferences', font=('Segoe UI',19,'bold')).pack(pady=(8,15))
-        switch=ctk.CTkSwitch(self.content,text='Privacy Mode',command=self.change_privacy_mode)
+        scroll = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        scroll.pack(fill='both', expand=True, padx=12, pady=(0, 10))
+        ctk.CTkLabel(scroll, text='Privacy & Preferences', font=('Segoe UI',19,'bold')).pack(pady=(8,15))
+        switch=ctk.CTkSwitch(scroll,text='Privacy Mode',command=self.change_privacy_mode)
         switch.pack(pady=12)
         self.privacy_switch=switch
         if self.privacy_mode: switch.select()
-        ctk.CTkLabel(self.content,text='Hide the computer name, Windows username, and IPv4 addresses in displayed information.',wraplength=600).pack(pady=8)
-        ctk.CTkLabel(self.content,text='This does not erase existing logs, hide other applications, or guarantee that every identifier is masked.',wraplength=600,text_color='gray70').pack(pady=8)
-        ctk.CTkLabel(self.content, text='Appearance', font=('Segoe UI', 19, 'bold')).pack(pady=(18, 6))
-        ctk.CTkLabel(self.content, text='Accent color (applies immediately and is saved)').pack(pady=(0, 7))
-        palette = ctk.CTkFrame(self.content, fg_color='transparent')
+        ctk.CTkLabel(scroll,text='Hide the computer name, Windows username, and IPv4 addresses in displayed information.',wraplength=600).pack(pady=8)
+        ctk.CTkLabel(scroll,text='This does not erase existing logs, hide other applications, or guarantee that every identifier is masked.',wraplength=600,text_color='gray70').pack(pady=8)
+        ctk.CTkLabel(scroll, text='Appearance', font=('Segoe UI', 19, 'bold')).pack(pady=(18, 6))
+        ctk.CTkLabel(scroll, text='Accent color (applies immediately and is saved)').pack(pady=(0, 7))
+        palette = ctk.CTkFrame(scroll, fg_color='transparent')
         self.accent_palette_buttons = {}
         palette.pack(pady=(0, 7))
         for index, (name, (primary, hover)) in enumerate(ACCENTS.items()):
@@ -384,8 +404,249 @@ class RaksToolKit(ctk.CTk):
                                    command=lambda selected=name: self.change_accent(selected))
             button.grid(row=index // 5, column=index % 5, padx=4, pady=4)
             self.accent_palette_buttons[name] = button
-        ctk.CTkLabel(self.content,text=f'RaksToolKit version {VERSION}').pack(pady=12)
-        ctk.CTkLabel(self.content,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
+        ctk.CTkLabel(scroll, text='RaksToolKit Updates', font=('Segoe UI', 19, 'bold')).pack(pady=(18, 8))
+        ctk.CTkLabel(scroll, text=f'Installed version: v{VERSION}').pack(pady=3)
+        self.app_update_version_label = ctk.CTkLabel(scroll, text='')
+        self.app_update_version_label.pack(pady=3)
+        self.app_update_button = ctk.CTkButton(scroll, text='Check for Updates',
+                                              command=self.start_app_update_check)
+        self.app_update_button.pack(pady=8)
+        self.app_download_button = ctk.CTkButton(scroll, text='Download Update', command=self.start_app_download)
+        self.app_download_button.pack(pady=5)
+        self.app_install_button = ctk.CTkButton(scroll, text='Install Update', command=self.start_app_install)
+        self.app_install_button.pack(pady=5)
+        self.app_download_bar = ctk.CTkProgressBar(scroll, width=260)
+        self.app_download_bar.pack(pady=5)
+        self.app_download_bar.set(0)
+        self.app_download_label = ctk.CTkLabel(scroll, text='')
+        self.app_download_label.pack(pady=3)
+        self.app_update_status_label = ctk.CTkLabel(scroll, text='', wraplength=420)
+        self.app_update_status_label.pack(pady=5)
+        ctk.CTkLabel(scroll, text='Stable releases from the official GitHub repository.\nUpdates are verified before installation. The application restarts after installation.',
+                     text_color='gray70', wraplength=420).pack(pady=5)
+        self.render_app_update_status()
+        ctk.CTkLabel(scroll,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
+
+    def render_app_update_status(self):
+        if self.current_page != 'Settings':
+            return
+        self.app_update_version_label.configure(text=f'Latest stable version: {self.app_update_version}')
+        self.app_update_status_label.configure(text=self.app_update_status[0],
+                                               text_color=self.app_update_status[1])
+        busy = self.app_update_busy or self.app_download_busy or getattr(self, "app_handover_uncertain", False)
+        self.app_update_button.configure(state='disabled' if busy else 'normal')
+        self.app_download_button.configure(state='normal' if self.can_download_update() else 'disabled')
+        self.refresh_app_install_button()
+        received, total = self.app_download_progress
+        bar = self.app_download_bar
+        if self.app_download_busy and total is None:
+            if bar.cget('mode') != 'indeterminate':
+                bar.configure(mode='indeterminate')
+                bar.start()
+        else:
+            bar.stop()
+            bar.configure(mode='determinate')
+            bar.set(1 if self.app_download_complete else min(1, received / total) if total else 0)
+        if self.app_download_complete:
+            detail = f'100% | {received / 1048576:.1f} MiB verified'
+        elif total:
+            detail = f'{received / total:.0%} | {received / 1048576:.1f} / {total / 1048576:.1f} MiB'
+        elif self.app_download_busy:
+            detail = f'{received / 1048576:.1f} MiB downloaded'
+        else:
+            detail = ''
+        self.app_download_label.configure(text=detail)
+
+    def app_install_blocker(self):
+        """Return the reason installation is unavailable, or None."""
+        if getattr(self, "app_handover_uncertain", False):
+            return "Updater state uncertain. Keep the application open and inspect the updater logs."
+        if self.app_update_busy or self.app_download_busy:
+            return 'Wait for update preparation to finish.'
+        if not self.app_download_complete or self.app_staged_path is None:
+            return 'Download and prepare an update first.'
+        if self.running_task or any((self.dashboard_busy, self.storage_busy,
+                                     self.gaming_busy, self.power_plan_refresh_busy,
+                                     self.network_refreshing)):
+            return 'Wait for active background tasks to finish.'
+        if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+            return 'Installation requires the packaged Windows application.'
+        installed = Path(sys.executable).parent
+        staged = Path(self.app_staged_path)
+        try:
+            for root in (installed, staged):
+                if root.name != 'RaksToolKit' or not root.is_dir():
+                    return 'A dedicated RaksToolKit portable folder is required.'
+                if {p.name for p in root.iterdir()} != {'RaksToolKit.exe', '_internal'}:
+                    return 'Unexpected files in the portable application folder.'
+                if not (root / 'RaksToolKit.exe').is_file() or not (root / '_internal').is_dir():
+                    return 'The portable application folder is incomplete.'
+            if Path(sys.executable).name != 'RaksToolKit.exe':
+                return 'Unexpected application executable.'
+            for root in (installed, staged):
+                if not (root / '_internal' / 'RaksToolKitUpdater.exe').is_file():
+                    return 'Bundled updater missing from the application or update.'
+        except OSError:
+            return 'Unable to inspect the portable application folders.'
+        return None
+
+    def refresh_app_install_button(self):
+        if self.current_page == 'Settings' and hasattr(self, 'app_install_button'):
+            self.app_install_button.configure(
+                state='disabled' if self.app_install_blocker() else 'normal')
+
+    def start_app_install(self):
+        blocker = self.app_install_blocker()
+        if blocker:
+            messagebox.showinfo('Installation unavailable', blocker)
+            return
+        staged = self.app_staged_path
+        if not messagebox.askyesno('Install Update',
+                'Install the verified update? RaksToolKit will close and restart automatically.'):
+            return
+        # The confirmation dialog runs a nested event loop; recheck afterwards.
+        blocker = self.app_install_blocker()
+        if blocker or staged != self.app_staged_path:
+            messagebox.showinfo('Installation unavailable', blocker or 'Prepared update changed.')
+            return
+        installed = Path(sys.executable).parent
+        # Deliberately synchronous: no new UI tasks may start during handover.
+        try:
+            launch_updater(staged, installed)
+        except UpdaterStopUnconfirmed as exc:
+            self.app_handover_uncertain = True
+            self.app_update_status = ('Updater state uncertain. Keep application open.', '#f08080')
+            self.render_app_update_status()
+            messagebox.showerror('Updater state uncertain', self.display_text(str(exc)))
+            return
+        except Exception as exc:
+            self.app_update_status = ('Installation handover failed. Update retained.', '#f08080')
+            self.render_app_update_status()
+            messagebox.showerror('Installation failed', self.display_text(str(exc)))
+            return
+        # Do not call close_app(): it deletes the staged tree.
+        self.destroy()
+
+    def can_download_update(self):
+        release = self.app_update_release
+        return bool(not getattr(self, "app_handover_uncertain", False)
+                    and not self.app_update_busy and not self.app_download_busy
+                    and not self.app_download_complete and release
+                    and version_key(release.version)[-1] == 1
+                    and release.is_newer_than(VERSION)
+                    and release.archive_url and release.checksum_url)
+
+    def start_app_download(self):
+        if not self.can_download_update():
+            return
+        release = self.app_update_release
+        if not messagebox.askyesno('Download Update', f'Download, verify and prepare {release.version}? No files will be installed.'):
+            return
+        if not self.can_download_update() or release != self.app_update_release:
+            return
+        self.app_download_busy = True
+        self.app_download_progress = (0, None)
+        self.app_update_status = ('Downloading and verifying update...', '#e0b66a')
+        self.render_app_update_status()
+        try:
+            threading.Thread(target=self.app_download_worker, args=(release,), daemon=False).start()
+        except Exception as exc:
+            self.finish_app_download(None, str(exc), None)
+
+    def app_download_worker(self, release):
+        last = 0.0
+        def progress(received, total):
+            nonlocal last
+            now = time.monotonic()
+            if now - last >= 0.1 or received == total:
+                self.events.put(('app_download_progress', received, total))
+                last = now
+        staged = None
+        try:
+            archive = download_update(release, VERSION, progress=progress)
+            try:
+                size = archive.stat().st_size
+                self.events.put(('app_download_staging',))
+                staged = stage_update(archive)
+            finally:
+                shutil.rmtree(archive.parent)
+            self.events.put(('app_download_result', size, None, staged))
+        except Exception as exc:
+            if staged is not None:
+                shutil.rmtree(staged.parent, ignore_errors=True)
+            self.events.put(('app_download_result', None, str(exc), None))
+
+    def finish_app_download(self, size, error, staged=None):
+        self.app_download_busy = False
+        self.app_download_complete = error is None and size is not None and staged is not None
+        self.app_staged_path = staged if self.app_download_complete else None
+        self.app_download_progress = (size, size) if self.app_download_complete else (0, None)
+        self.app_update_status = (
+            ('Update verified and prepared successfully. Ready for installation.', '#70c080')
+            if self.app_download_complete else ('Download, verification or preparation failed. Please try again.', '#f08080'))
+        self.render_app_update_status()
+
+    def discard_app_stage(self):
+        if getattr(self, "app_handover_uncertain", False):
+            messagebox.showwarning("Updater state uncertain", "Keep RaksToolKit open until the updater has stopped.")
+            return False
+        if self.app_staged_path is not None:
+            try:
+                shutil.rmtree(self.app_staged_path.parent)
+            except OSError as exc:
+                messagebox.showerror('Update cleanup failed', str(exc))
+                return False
+            self.app_staged_path = None
+        self.app_download_complete = False
+        self.app_download_progress = (0, None)
+        return True
+
+    def close_app(self):
+        if self.app_download_busy:
+            messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish before closing.')
+            return
+        if self.discard_app_stage():
+            self.destroy()
+
+    def start_app_update_check(self):
+        if self.app_update_busy or self.app_download_busy:
+            return
+        if not self.discard_app_stage():
+            return
+        self.app_update_release = None
+        self.app_download_complete = False
+        self.app_download_progress = (0, None)
+        self.app_update_busy = True
+        self.app_update_version = 'Checking...'
+        self.app_update_status = ('Checking GitHub for updates...', '#e0b66a')
+        self.render_app_update_status()
+        threading.Thread(target=self.app_update_worker, daemon=True).start()
+
+    def app_update_worker(self):
+        try:
+            release = fetch_latest_release()
+            self.events.put(('app_update_result', release, None))
+        except Exception as exc:
+            self.events.put(('app_update_result', None, str(exc)))
+
+    def finish_app_update_check(self, release, error):
+        self.app_update_busy = False
+        if error is not None or release is None:
+            self.app_update_version = 'Unavailable'
+            self.app_update_status = ('Unable to check for updates. Please try again.', '#f08080')
+        else:
+            self.app_update_release = release
+            self.app_update_version = release.version
+            if release.is_newer_than(VERSION):
+                message = 'A newer stable version is available.'
+                if not release.archive_url or not release.checksum_url:
+                    message += ' Automatic installation assets are incomplete.'
+                self.app_update_status = (message, '#e0b66a')
+            elif version_key(release.version) == version_key(VERSION):
+                self.app_update_status = ('Latest version installed.', '#70c080')
+            else:
+                self.app_update_status = ('You are running a newer version than the latest stable release.', '#70c080')
+        self.render_app_update_status()
 
     def change_privacy_mode(self):
         enabled=bool(self.privacy_switch.get())
@@ -885,11 +1146,17 @@ class RaksToolKit(ctk.CTk):
         self.activity_output.configure(state='disabled')
 
     def request_elevation(self):
+        if self.app_download_busy:
+            messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish.')
+            return
         if self.running_task:
             messagebox.showwarning('Task running', 'Wait for the current task to finish.')
             return
         if not messagebox.askyesno('Administrator permissions', 'Restart RaksToolKit as administrator?'):
             return
+        if not self.discard_app_stage():
+            return
+        self.render_app_update_status()
         try:
             relaunch_as_admin()
         except OSError as exc:
@@ -1059,7 +1326,17 @@ class RaksToolKit(ctk.CTk):
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] == 'dashboard_result':
+                if event[0] == 'app_update_result':
+                    self.finish_app_update_check(event[1], event[2])
+                elif event[0] == 'app_download_progress':
+                    self.app_download_progress = (event[1], event[2])
+                    self.render_app_update_status()
+                elif event[0] == 'app_download_staging':
+                    self.app_update_status = ('Preparing verified update...', '#e0b66a')
+                    self.render_app_update_status()
+                elif event[0] == 'app_download_result':
+                    self.finish_app_download(event[1], event[2], event[3])
+                elif event[0] == 'dashboard_result':
                     _, system, volumes, error = event
                     self.dashboard_busy = False
                     self.render_dashboard(system, volumes, error)
@@ -1191,6 +1468,7 @@ class RaksToolKit(ctk.CTk):
                     self.update_power_plan_buttons()
         except queue.Empty:
             pass
+        self.refresh_app_install_button()
         self.after(100, self.process_events)
 
 
