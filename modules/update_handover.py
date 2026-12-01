@@ -51,10 +51,13 @@ def launch_updater(staged, installed, *, timeout=20.0, popen=subprocess.Popen):
         shutil.copy2(source, executable)
         args = [str(executable), '--pid', str(os.getpid()), '--staged', str(staged),
                 '--installed', str(installed), '--control', str(control)]
+        env = os.environ.copy()
+        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
         with (root / 'launcher.log').open('wb') as log:
             process = popen(args, cwd=str(root), shell=False, stdin=subprocess.DEVNULL,
                             stdout=log, stderr=subprocess.STDOUT,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                            env=env)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if process.poll() is not None:

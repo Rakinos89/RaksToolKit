@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,20 @@ class HandoverTests(unittest.TestCase):
         result = launch_updater(self.staged, self.installed, popen=spawn)
         self.assertEqual(result.directory, self.work)
         self.assertIsNone(result.process.poll())
+
+    def test_independent_runtime_environment(self):
+        def spawn(args, **kwargs):
+            self.assertEqual(kwargs['env']['PYINSTALLER_RESET_ENVIRONMENT'], '1')
+            self.assertEqual(kwargs['env']['RAKS_TEST_SENTINEL'], 'preserved')
+            self.assertEqual(os.environ['PYINSTALLER_RESET_ENVIRONMENT'], '0')
+            control = Path(args[args.index('--control') + 1])
+            (control / 'ready').write_text('ready\n', encoding='ascii')
+            return FakeProcess()
+
+        with patch.dict(os.environ, {'PYINSTALLER_RESET_ENVIRONMENT': '0',
+                                     'RAKS_TEST_SENTINEL': 'preserved'}):
+            launch_updater(self.staged, self.installed, popen=spawn)
+            self.assertEqual(os.environ['PYINSTALLER_RESET_ENVIRONMENT'], '0')
 
     def test_missing_updater(self):
         self.source.unlink()

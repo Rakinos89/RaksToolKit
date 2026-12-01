@@ -1,6 +1,9 @@
+import os
+import tempfile
 import unittest
-from unittest.mock import Mock
-from modules.update_worker import run_update
+from pathlib import Path
+from unittest.mock import Mock, patch
+from modules.update_worker import restart, run_update
 
 
 class UpdateWorkerTests(unittest.TestCase):
@@ -39,3 +42,19 @@ class UpdateWorkerTests(unittest.TestCase):
         self.launch.side_effect = OSError('launch failed')
         self.assertEqual(self.run_worker(), 3)
         self.assertIn('backup', self.report.call_args.args[0])
+
+    def test_restart_independent_runtime_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            installed = Path(directory).resolve()
+            with patch.dict(os.environ, {'PYINSTALLER_RESET_ENVIRONMENT': '0',
+                                         'RAKS_TEST_SENTINEL': 'preserved'}):
+                with patch('modules.update_worker.subprocess.Popen') as popen:
+                    restart(installed)
+                    popen.assert_called_once()
+                    args, kwargs = popen.call_args
+                    self.assertEqual(args, ([str(installed / 'RaksToolKit.exe')],))
+                    self.assertEqual(kwargs['cwd'], str(installed))
+                    self.assertFalse(kwargs['shell'])
+                    self.assertEqual(kwargs['env']['PYINSTALLER_RESET_ENVIRONMENT'], '1')
+                    self.assertEqual(kwargs['env']['RAKS_TEST_SENTINEL'], 'preserved')
+                    self.assertEqual(os.environ['PYINSTALLER_RESET_ENVIRONMENT'], '0')

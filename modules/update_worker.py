@@ -39,7 +39,16 @@ def wait_for_parent(pid, ready, timeout_ms=60000):
 
 def restart(installed):
     exe = Path(installed).resolve() / 'RaksToolKit.exe'
-    subprocess.Popen([str(exe)], cwd=str(exe.parent), shell=False)
+
+    env = os.environ.copy()
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+
+    subprocess.Popen(
+        [str(exe)],
+        cwd=str(exe.parent),
+        shell=False,
+        env=env,
+    )
 
 
 def run_update(pid, staged, installed, ready, report, *, wait=wait_for_parent,
