@@ -411,6 +411,8 @@ class RaksToolKit(ctk.CTk):
         self.app_update_button.pack(pady=8)
         self.app_download_button = ctk.CTkButton(scroll, text='Download Update', command=self.start_app_download)
         self.app_download_button.pack(pady=5)
+        self.app_install_button = ctk.CTkButton(scroll, text='Install Update', command=self.preview_app_install)
+        self.app_install_button.pack(pady=5)
         self.app_download_bar = ctk.CTkProgressBar(scroll, width=260)
         self.app_download_bar.pack(pady=5)
         self.app_download_bar.set(0)
@@ -432,6 +434,7 @@ class RaksToolKit(ctk.CTk):
         busy = self.app_update_busy or self.app_download_busy
         self.app_update_button.configure(state='disabled' if busy else 'normal')
         self.app_download_button.configure(state='normal' if self.can_download_update() else 'disabled')
+        self.refresh_app_install_button()
         received, total = self.app_download_progress
         bar = self.app_download_bar
         if self.app_download_busy and total is None:
@@ -451,6 +454,50 @@ class RaksToolKit(ctk.CTk):
         else:
             detail = ''
         self.app_download_label.configure(text=detail)
+
+    def app_install_blocker(self):
+        """Return the reason installation is unavailable, or None."""
+        if self.app_update_busy or self.app_download_busy:
+            return 'Wait for update preparation to finish.'
+        if not self.app_download_complete or self.app_staged_path is None:
+            return 'Download and prepare an update first.'
+        if self.running_task or any((self.dashboard_busy, self.storage_busy,
+                                     self.gaming_busy, self.power_plan_refresh_busy,
+                                     self.network_refreshing)):
+            return 'Wait for active background tasks to finish.'
+        if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+            return 'Installation requires the packaged Windows application.'
+        installed = Path(sys.executable).parent
+        staged = Path(self.app_staged_path)
+        try:
+            for root in (installed, staged):
+                if root.name != 'RaksToolKit' or not root.is_dir():
+                    return 'A dedicated RaksToolKit portable folder is required.'
+                if {p.name for p in root.iterdir()} != {'RaksToolKit.exe', '_internal'}:
+                    return 'Unexpected files in the portable application folder.'
+                if not (root / 'RaksToolKit.exe').is_file() or not (root / '_internal').is_dir():
+                    return 'The portable application folder is incomplete.'
+            if Path(sys.executable).name != 'RaksToolKit.exe':
+                return 'Unexpected application executable.'
+            for root in (installed, staged):
+                if not (root / '_internal' / 'RaksToolKitUpdater.exe').is_file():
+                    return 'Bundled updater missing from the application or update.'
+        except OSError:
+            return 'Unable to inspect the portable application folders.'
+        return None
+
+    def refresh_app_install_button(self):
+        if self.current_page == 'Settings' and hasattr(self, 'app_install_button'):
+            self.app_install_button.configure(
+                state='disabled' if self.app_install_blocker() else 'normal')
+
+    def preview_app_install(self):
+        blocker = self.app_install_blocker()
+        if blocker:
+            messagebox.showinfo('Installation unavailable', blocker)
+            return
+        messagebox.showinfo('Update ready', 'Installation eligibility checks passed. '
+                            'This development step does not replace any files.')
 
     def can_download_update(self):
         release = self.app_update_release
@@ -1389,6 +1436,7 @@ class RaksToolKit(ctk.CTk):
                     self.update_power_plan_buttons()
         except queue.Empty:
             pass
+        self.refresh_app_install_button()
         self.after(100, self.process_events)
 
 

@@ -23,6 +23,7 @@ class UiRecoveryTests(unittest.TestCase):
             set_power_plan_status=Mock(),
             update_task_buttons=Mock(),
             update_power_plan_buttons=Mock(),
+            refresh_app_install_button=Mock(),
             after=Mock(),
             process_events=lambda: None,
         )

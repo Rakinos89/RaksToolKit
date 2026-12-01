@@ -70,3 +70,61 @@ class AppDownloadUITests(unittest.TestCase):
             self.assertTrue(staged.exists())
             self.assertEqual(self.app.events.get_nowait(), ('app_download_staging',))
             self.assertEqual(self.app.events.get_nowait(), ('app_download_result', 3, None, staged))
+
+
+class AppInstallEligibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.installed = root / 'installed' / 'RaksToolKit'
+        self.staged = root / 'staged' / 'RaksToolKit'
+        for folder in (self.installed, self.staged):
+            (folder / '_internal').mkdir(parents=True)
+            (folder / 'RaksToolKit.exe').touch()
+            (folder / '_internal' / 'RaksToolKitUpdater.exe').touch()
+        self.app = SimpleNamespace(app_update_busy=False, app_download_busy=False,
+            app_download_complete=True, app_staged_path=self.staged, running_task=None,
+            dashboard_busy=False, storage_busy=False, gaming_busy=False,
+            power_plan_refresh_busy=False, network_refreshing=False)
+        self.app.app_install_blocker = lambda: RaksToolKit.app_install_blocker(self.app)
+        for name, value in [('platform', 'win32'), ('frozen', True),
+                            ('executable', str(self.installed / 'RaksToolKit.exe'))]:
+            patcher = patch('main.sys.' + name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_ready(self):
+        self.assertIsNone(self.app.app_install_blocker())
+
+    def test_busy(self):
+        for name in ('app_update_busy', 'app_download_busy', 'running_task',
+                     'dashboard_busy', 'storage_busy', 'gaming_busy',
+                     'power_plan_refresh_busy', 'network_refreshing'):
+            with self.subTest(name=name):
+                old = getattr(self.app, name)
+                setattr(self.app, name, True)
+                self.assertIsNotNone(self.app.app_install_blocker())
+                setattr(self.app, name, old)
+
+    def test_no_stage(self):
+        self.app.app_staged_path = None
+        self.assertIsNotNone(self.app.app_install_blocker())
+
+    def test_source_mode(self):
+        with patch('main.sys.frozen', False):
+            self.assertIsNotNone(self.app.app_install_blocker())
+
+    def test_missing_updater(self):
+        (self.staged / '_internal' / 'RaksToolKitUpdater.exe').unlink()
+        self.assertIsNotNone(self.app.app_install_blocker())
+
+    def test_extra_file(self):
+        (self.installed / 'notes.txt').touch()
+        self.assertIsNotNone(self.app.app_install_blocker())
+
+    @patch('main.messagebox.showinfo')
+    def test_preview_only(self, info):
+        RaksToolKit.preview_app_install(self.app)
+        info.assert_called_once()
+        self.assertTrue(self.staged.exists())
