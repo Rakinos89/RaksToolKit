@@ -2,7 +2,7 @@
 
 **A Windows maintenance, system monitoring, and gaming utility built with Python.**
 
-RaksToolKit is an open-source Windows desktop application that brings practical system tools into one graphical interface. It provides monitoring, maintenance, gaming utilities, software update checks, and privacy-conscious display options. Download the portable Windows build to use it without installing Python.
+RaksToolKit is an open-source Windows desktop application that brings practical system tools into one graphical interface. It provides monitoring, maintenance, gaming utilities, software update checks, integrated application updates in v1.2.0, and privacy-conscious display options. Download the portable Windows build to use it without installing Python.
 
 
 ## Download for Windows
@@ -55,6 +55,18 @@ The overview below includes features in the upcoming v1.2.0 development build. T
 - Update all detected packages or select individual packages to update
 - Review command output and completion status
 - Some packages may require administrator privileges or user interaction
+- Handle winget source agreements with user consent
+
+### RaksToolKit Self-Updater (v1.2.0)
+- Check the official GitHub repository for newer stable releases from Settings
+- Download updates with progress feedback and SHA-256 checksum verification
+- Validate and stage update archives before installation
+- Install updates using a bundled standalone updater with backup and rollback mechanisms
+- Automatically restart the application after successful installation
+- Preserve user preferences during updates
+- Prevent downgrades when the installed version is newer than the latest stable release
+
+The updater is included in the v1.2.0 portable build. Users of earlier versions without the self-updater must first download and extract a supported release manually. Keep the entire application folder intact and ensure it is writable before installing an update.
 
 ### Gaming & Performance
 - NVIDIA GPU monitoring via `nvidia-smi`, including utilization, temperature, VRAM, clocks, and power where available
@@ -87,7 +99,7 @@ The overview below includes features in the upcoming v1.2.0 development build. T
 - Clearer software update selection and completion feedback
 - Ten selectable accent colors with persistent preferences
 - Accent-aware live graphs and interface controls
-- Updated default window geometry (900 × 1100); smaller-display compatibility is still being reviewed
+- Compact window layout; smaller-display compatibility is still being reviewed
 
 ## Requirements
 - Windows 10 or Windows 11 (64-bit)
@@ -101,8 +113,6 @@ Some maintenance and update operations require administrator privileges. Extende
 ## Screenshots
 
 Screenshots of RaksToolKit v1.2.0.
-
-<!-- TODO: Add the Storage screenshot after saving it in assets/screenshots. -->
 
 ### Dashboard
 ![RaksToolKit Dashboard](assets/screenshots/rakstoolkit_dashboard.png)
@@ -198,7 +208,7 @@ Some tests involving Windows symbolic links may be skipped when the required per
 | Pre-v1.0 | Documentation, license, automated testing, reliability and UI improvements | Complete |
 | v1.0.0 | Stable release, RaksToolKit branding, and final packaging | Released |
 | v1.1.0 | AMD GPU monitoring, Network overview, Software Updates, and UI improvements | Released |
-| v1.2.0 | Expanded hardware monitoring, disk health, live graphs, ten accent colors, CPU sampling fixes, and build version automation | Release testing |
+| v1.2.0 | Expanded hardware monitoring, disk health, live graphs, ten accent colors, CPU sampling fixes, build version automation, and integrated self-updater | Release testing |
 
 ## Building a Windows Release
 
@@ -208,9 +218,9 @@ From the repository root, on Windows with a configured `.venv` and PyInstaller i
 .\build.ps1
 ```
 
-The script uses PyInstaller from the virtual environment, bundles the application icon, builds the executable, and writes the portable ZIP and a SHA-256 checksum into `dist`. It does not upload or publish a GitHub release. The icon must exist at `assets/icons/rakstoolkit.ico`.
+The script uses PyInstaller from the virtual environment, bundles the application icon, builds the main executable and standalone `RaksToolKitUpdater.exe`, places the updater in the application’s `_internal` folder, and writes the portable ZIP and a SHA-256 checksum into `dist`. It does not upload or publish a GitHub release. The icon must exist at `assets/icons/rakstoolkit.ico`.
 
-**Before publishing a new version**, update the application version (the build script derives the ZIP version from it), build the ZIP, and test the extracted portable application on Windows.
+**Before publishing a new version**, update the application version (the build script derives the ZIP version from it), build the ZIP, and test the extracted portable application on Windows. Publish both the matching portable ZIP and its `.sha256.txt` checksum as assets of the stable GitHub release so the self-updater can verify downloads. Never publish isolated UI test builds.
 
 ## Technology Stack
 - **Python:** Application logic
@@ -219,7 +229,7 @@ The script uses PyInstaller from the virtual environment, bundles the applicatio
 - **AMD ADLX bindings:** Optional AMD GPU monitoring
 - **Windows utilities and winget:** Diagnostics, maintenance, and software updates
 - **PyInstaller:** Windows portable build
-- **Git & GitHub:** Version control and releases
+- **Git & GitHub:** Version control, releases, and stable release detection
 
 ## Project Status
 
@@ -227,9 +237,9 @@ The script uses PyInstaller from the virtual environment, bundles the applicatio
 
 **Next release: v1.2.0 (release testing)**
 
-RaksToolKit is under active development. Version 1.2.0 introduces expanded hardware monitoring, physical disk health, rolling live graphs, additional accent colors, and monitoring reliability and performance improvements.
+RaksToolKit is under active development. Version 1.2.0 introduces expanded hardware monitoring, physical disk health, rolling live graphs, additional accent colors, monitoring reliability and performance improvements, and an integrated self-updater.
 
-The latest recorded automated test run completed with 113 passing tests, two permission-related skips, and no failures. The development portable build has been generated; external AMD CPU testing and final release checks are pending.
+The latest recorded automated test run completed with 181 passing tests, two permission-related skips, and no failures (183 tests total). An isolated end-to-end UI update from v1.2.0 to a v1.2.1 test target succeeded, including application restart, executable replacement, backup verification, and byte-for-byte preservation of settings. The updated application also correctly recognized that its installed version was newer than the published v1.1.0 release. Final production packaging and release checks are pending.
 
 AMD GPU monitoring has passed automated tests but still requires validation on physical AMD graphics hardware. Monitoring capabilities may vary depending on hardware and driver support.
 
