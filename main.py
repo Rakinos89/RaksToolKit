@@ -15,6 +15,7 @@ import psutil
 
 from modules.app_updater import fetch_latest_release, version_key
 from modules.update_download import download_update
+from modules.update_extract import stage_update
 from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
@@ -103,6 +104,7 @@ class RaksToolKit(ctk.CTk):
         self.app_download_busy = False
         self.app_download_progress = (0, None)
         self.app_download_complete = False
+        self.app_staged_path = None
         self.protocol('WM_DELETE_WINDOW', self.close_app)
         self.app_update_version = 'Not checked'
         self.app_update_status = ('Check for the latest stable release.', 'gray70')
@@ -416,7 +418,7 @@ class RaksToolKit(ctk.CTk):
         self.app_download_label.pack(pady=3)
         self.app_update_status_label = ctk.CTkLabel(scroll, text='', wraplength=420)
         self.app_update_status_label.pack(pady=5)
-        ctk.CTkLabel(scroll, text='Stable releases from the official GitHub repository.\nDownloads are verified but not installed in this version.',
+        ctk.CTkLabel(scroll, text='Stable releases from the official GitHub repository.\nDownloads are verified and prepared but not installed in this version.',
                      text_color='gray70', wraplength=420).pack(pady=5)
         self.render_app_update_status()
         ctk.CTkLabel(scroll,text=self.display_text(f'Activity log: {LOG_PATH}'),wraplength=650).pack(pady=12)
@@ -462,7 +464,7 @@ class RaksToolKit(ctk.CTk):
         if not self.can_download_update():
             return
         release = self.app_update_release
-        if not messagebox.askyesno('Download Update', f'Download and verify {release.version}? No files will be installed.'):
+        if not messagebox.askyesno('Download Update', f'Download, verify and prepare {release.version}? No files will be installed.'):
             return
         if not self.can_download_update() or release != self.app_update_release:
             return
@@ -473,7 +475,7 @@ class RaksToolKit(ctk.CTk):
         try:
             threading.Thread(target=self.app_download_worker, args=(release,), daemon=False).start()
         except Exception as exc:
-            self.finish_app_download(None, str(exc))
+            self.finish_app_download(None, str(exc), None)
 
     def app_download_worker(self, release):
         last = 0.0
@@ -483,34 +485,54 @@ class RaksToolKit(ctk.CTk):
             if now - last >= 0.1 or received == total:
                 self.events.put(('app_download_progress', received, total))
                 last = now
+        staged = None
         try:
             archive = download_update(release, VERSION, progress=progress)
             try:
                 size = archive.stat().st_size
+                self.events.put(('app_download_staging',))
+                staged = stage_update(archive)
             finally:
-                # Stage 3B is verification only; retain no executable archive.
                 shutil.rmtree(archive.parent)
-            self.events.put(('app_download_result', size, None))
+            self.events.put(('app_download_result', size, None, staged))
         except Exception as exc:
-            self.events.put(('app_download_result', None, str(exc)))
+            if staged is not None:
+                shutil.rmtree(staged.parent, ignore_errors=True)
+            self.events.put(('app_download_result', None, str(exc), None))
 
-    def finish_app_download(self, size, error):
+    def finish_app_download(self, size, error, staged=None):
         self.app_download_busy = False
-        self.app_download_complete = error is None and size is not None
+        self.app_download_complete = error is None and size is not None and staged is not None
+        self.app_staged_path = staged if self.app_download_complete else None
         self.app_download_progress = (size, size) if self.app_download_complete else (0, None)
         self.app_update_status = (
-            ('Update downloaded and verified successfully. Installation is not yet available. Test archive removed.', '#70c080')
-            if self.app_download_complete else ('Download or verification failed. Please try again.', '#f08080'))
+            ('Update verified and prepared successfully. Installation is not yet available.', '#70c080')
+            if self.app_download_complete else ('Download, verification or preparation failed. Please try again.', '#f08080'))
         self.render_app_update_status()
+
+    def discard_app_stage(self):
+        if self.app_staged_path is not None:
+            try:
+                shutil.rmtree(self.app_staged_path.parent)
+            except OSError as exc:
+                messagebox.showerror('Update cleanup failed', str(exc))
+                return False
+            self.app_staged_path = None
+        self.app_download_complete = False
+        self.app_download_progress = (0, None)
+        return True
 
     def close_app(self):
         if self.app_download_busy:
-            messagebox.showinfo('Download in progress', 'Please wait for the update download to finish before closing.')
+            messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish before closing.')
             return
-        self.destroy()
+        if self.discard_app_stage():
+            self.destroy()
 
     def start_app_update_check(self):
         if self.app_update_busy or self.app_download_busy:
+            return
+        if not self.discard_app_stage():
             return
         self.app_update_release = None
         self.app_download_complete = False
@@ -1045,11 +1067,17 @@ class RaksToolKit(ctk.CTk):
         self.activity_output.configure(state='disabled')
 
     def request_elevation(self):
+        if self.app_download_busy:
+            messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish.')
+            return
         if self.running_task:
             messagebox.showwarning('Task running', 'Wait for the current task to finish.')
             return
         if not messagebox.askyesno('Administrator permissions', 'Restart RaksToolKit as administrator?'):
             return
+        if not self.discard_app_stage():
+            return
+        self.render_app_update_status()
         try:
             relaunch_as_admin()
         except OSError as exc:
@@ -1224,8 +1252,11 @@ class RaksToolKit(ctk.CTk):
                 elif event[0] == 'app_download_progress':
                     self.app_download_progress = (event[1], event[2])
                     self.render_app_update_status()
+                elif event[0] == 'app_download_staging':
+                    self.app_update_status = ('Preparing verified update...', '#e0b66a')
+                    self.render_app_update_status()
                 elif event[0] == 'app_download_result':
-                    self.finish_app_download(event[1], event[2])
+                    self.finish_app_download(event[1], event[2], event[3])
                 elif event[0] == 'dashboard_result':
                     _, system, volumes, error = event
                     self.dashboard_busy = False
