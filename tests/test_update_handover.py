@@ -23,7 +23,7 @@ class HandoverTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.installed = self.root / 'installed' / 'RaksToolKit'
         self.staged = self.root / 'staged' / 'RaksToolKit'
         for path in (self.installed, self.staged):
