@@ -45,7 +45,7 @@ from modules.network_overview import get_network_overview
 from modules.software_updates import check_updates, upgrade_all, upgrade_package, parse_upgrade_table, source_agreements_required
 from modules.system import REPAIR_COMMANDS, is_admin, relaunch_as_admin
 
-VERSION = '1.3.0-dev'
+VERSION = '1.3.0'
 EVENT_BATCH_LIMIT = 50
 EVENT_BATCH_SECONDS = 0.025
 EVENT_IDLE_DELAY_MS = 100
