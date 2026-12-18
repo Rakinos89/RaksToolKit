@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 import subprocess
 import threading
-from tkinter import TclError, messagebox
+from tkinter import TclError, filedialog, messagebox
 
 import customtkinter as ctk
 import psutil
@@ -22,6 +22,8 @@ from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
 from modules.disk_health import disk_health_snapshot
 from modules.diagnostics_view import collect_diagnostics, diagnostics_cards, diagnostics_status
+from modules.report_export import (effective_report_privacy, export_report_worker,
+                                   report_export_message, report_filename, report_path)
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
@@ -101,6 +103,8 @@ class RaksToolKit(ctk.CTk):
         self.storage_busy = False
         self.diagnostics_busy = False
         self.diagnostics_snapshot = None
+        self.report_export_busy = False
+        self.report_export_status = ('', 'gray70')
         self.network_refreshing = False
         self.network_snapshot = None
         self.app_update_busy = False
@@ -243,6 +247,29 @@ class RaksToolKit(ctk.CTk):
             self.content, text='Reading system information...', text_color='gray70',
             wraplength=300, justify='left')
         self.diagnostics_status_label.pack(padx=12, pady=8)
+        report_controls = ctk.CTkFrame(self.content, corner_radius=10)
+        report_controls.pack(fill='x', padx=18, pady=(0, 8))
+        ctk.CTkLabel(report_controls, text='Export System Report',
+                     font=('Segoe UI', 15, 'bold')).pack(pady=(8, 4))
+        self.report_privacy_checkbox = ctk.CTkCheckBox(
+            report_controls, text='Privacy-filter report')
+        self.report_privacy_checkbox.pack(pady=(0, 4))
+        self.report_privacy_checkbox.select()
+        ctk.CTkLabel(report_controls, text='Hardware details remain visible.',
+                     text_color='gray70', wraplength=250).pack(pady=(0, 4))
+        report_buttons = ctk.CTkFrame(report_controls, fg_color='transparent')
+        report_buttons.pack(pady=(0, 6))
+        self.report_txt_button = ctk.CTkButton(
+            report_buttons, text='Export TXT', width=110,
+            command=lambda: self.start_report_export('txt'))
+        self.report_txt_button.pack(side='left', padx=4)
+        self.report_json_button = ctk.CTkButton(
+            report_buttons, text='Export JSON', width=110,
+            command=lambda: self.start_report_export('json'))
+        self.report_json_button.pack(side='left', padx=4)
+        self.report_export_label = ctk.CTkLabel(
+            report_controls, text='', wraplength=280, justify='left')
+        self.report_export_label.pack(padx=8, pady=(0, 4))
         self.diagnostics_panel = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
         self.diagnostics_panel.pack(fill='both', expand=True, padx=12, pady=(0, 12))
         if self.diagnostics_busy:
@@ -253,11 +280,13 @@ class RaksToolKit(ctk.CTk):
             self.refresh_diagnostics()
         else:
             self.render_diagnostics(self.diagnostics_snapshot)
+        self.update_report_export_controls()
 
     def refresh_diagnostics(self):
-        if self.current_page != 'Diagnostics' or self.diagnostics_busy:
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy or self.report_export_busy:
             return
         self.diagnostics_busy = True
+        self.update_report_export_controls()
         self.diagnostics_refresh_button.configure(state='disabled')
         self.diagnostics_status_label.configure(text='Reading system information...',
                                                 text_color='gray70')
@@ -273,6 +302,7 @@ class RaksToolKit(ctk.CTk):
         self.diagnostics_snapshot = snapshot
         if self.current_page == 'Diagnostics':
             self.render_diagnostics(snapshot)
+            self.update_report_export_controls()
 
     def render_diagnostics(self, snapshot):
         if self.current_page != 'Diagnostics':
@@ -304,6 +334,62 @@ class RaksToolKit(ctk.CTk):
                                  anchor='w', justify='left', wraplength=300).pack(
                                      anchor='w', padx=14, pady=2)
             ctk.CTkFrame(card, height=8, fg_color='transparent').pack(fill='x')
+
+    def update_report_export_controls(self):
+        if self.current_page != 'Diagnostics':
+            return
+        busy = self.diagnostics_busy or self.report_export_busy
+        state = 'disabled' if busy else 'normal'
+        self.report_txt_button.configure(state=state)
+        self.report_json_button.configure(state=state)
+        self.diagnostics_refresh_button.configure(state=state)
+        if self.privacy_mode:
+            self.report_privacy_checkbox.select()
+        self.report_privacy_checkbox.configure(
+            state='disabled' if busy or self.privacy_mode else 'normal')
+        status, color = self.report_export_status
+        self.report_export_label.configure(text=status, text_color=color)
+
+    def start_report_export(self, format_name):
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy or self.report_export_busy:
+            return
+
+        privacy = effective_report_privacy(self.privacy_mode, self.report_privacy_checkbox.get())
+        label = 'Text report' if format_name == 'txt' else 'JSON report'
+        try:
+            selection = filedialog.asksaveasfilename(
+                parent=self, title='Save System Report',
+                initialfile=report_filename(format_name),
+                defaultextension='.' + format_name,
+                filetypes=[(label, '*.' + format_name)],
+                confirmoverwrite=False)
+            path = report_path(selection, format_name)
+            if path is None:
+                return
+            overwrite = path.exists()
+            if overwrite and not messagebox.askyesno(
+                    'Replace existing report?', 'A file already exists at the selected location. Replace it?',
+                    parent=self):
+                return
+        except (TclError, OSError, ValueError):
+            self.report_export_status = ('Unable to select a report file. Check the filename and location.',
+                                         '#f08080')
+            self.update_report_export_controls()
+            return
+        self.report_export_busy = True
+        self.report_export_status = ('Collecting system and drive information...', 'gray70')
+        self.update_report_export_controls()
+        try:
+            threading.Thread(target=export_report_worker,
+                             args=(self.events, path, VERSION, privacy, overwrite),
+                             daemon=True).start()
+        except RuntimeError:
+            self.finish_report_export('failed')
+
+    def finish_report_export(self, status):
+        self.report_export_busy = False
+        self.report_export_status = report_export_message(status)
+        self.update_report_export_controls()
 
     def build_storage(self):
         ctk.CTkLabel(self.content, text='Physical Drive Health (read-only)',
@@ -545,7 +631,8 @@ class RaksToolKit(ctk.CTk):
         if self.running_task or any((self.dashboard_busy, self.storage_busy,
                                      self.gaming_busy, self.power_plan_refresh_busy,
                                      self.network_refreshing,
-                                     getattr(self, 'diagnostics_busy', False))):
+                                     getattr(self, 'diagnostics_busy', False),
+                                     getattr(self, 'report_export_busy', False))):
             return 'Wait for active background tasks to finish.'
         if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
             return 'Installation requires the packaged Windows application.'
@@ -680,6 +767,9 @@ class RaksToolKit(ctk.CTk):
         return True
 
     def close_app(self):
+        if getattr(self, 'report_export_busy', False):
+            messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
+            return
         if self.app_download_busy:
             messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish before closing.')
             return
@@ -1224,6 +1314,9 @@ class RaksToolKit(ctk.CTk):
         self.activity_output.configure(state='disabled')
 
     def request_elevation(self):
+        if getattr(self, 'report_export_busy', False):
+            messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
+            return
         if self.app_download_busy:
             messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish.')
             return
@@ -1423,6 +1516,8 @@ class RaksToolKit(ctk.CTk):
                     self.render_storage(event[1])
                 elif event[0] == 'diagnostics_result':
                     self.finish_diagnostics(event[1])
+                elif event[0] == 'report_export_result':
+                    self.finish_report_export(event[1])
                 elif event[0] == 'network_overview_result':
                     _, data, error = event
                     self.network_refreshing = False
