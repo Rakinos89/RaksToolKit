@@ -126,6 +126,12 @@ class RaksToolKit(ctk.CTk):
         ctk.CTkLabel(self.sidebar, text='RaksToolKit', font=('Segoe UI', 25, 'bold')).pack(pady=(28, 4))
         ctk.CTkLabel(self.sidebar, text=f'v{VERSION}  •  ' + ('Administrator' if self.admin else 'Standard user'),
                      text_color='#70c080' if self.admin else '#e0b66a').pack(pady=(0, 28))
+        # Reserve the footer before packing the page navigation so the
+        # shared elevation control stays anchored to the bottom.
+        if not self.admin:
+            ctk.CTkButton(self.sidebar, text='Restart as Admin', height=39,
+                          command=self.request_elevation).pack(
+                              side='bottom', fill='x', padx=16, pady=(5, 16))
         for name in ('Dashboard', 'Storage', 'Diagnostics', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
             ctk.CTkButton(self.sidebar, text=name, height=39,
                           command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=5)
@@ -399,9 +405,6 @@ class RaksToolKit(ctk.CTk):
         self.storage_refresh_button = ctk.CTkButton(
             controls, text='Refresh Disk Health', command=self.refresh_storage)
         self.storage_refresh_button.pack(side='left', padx=5)
-        if not self.admin:
-            ctk.CTkButton(controls, text='Restart as Administrator',
-                          command=self.request_elevation).pack(side='left', padx=5)
         self.storage_status = ctk.CTkLabel(self.content, text='Reading physical drives...',
                                            text_color='gray70')
         self.storage_status.pack(pady=8)
@@ -1115,13 +1118,6 @@ class RaksToolKit(ctk.CTk):
         self.after(1000, self.refresh_stats)
 
     def build_maintenance(self):
-        if self.admin:
-            ctk.CTkLabel(self.content, text='Running as Administrator', text_color='#70c080').pack(pady=(0, 10))
-        else:
-            primary, hover = ACCENTS.get(self.accent_color, ACCENTS[DEFAULT_ACCENT])
-            ctk.CTkButton(self.content, text='Restart as Administrator',
-                          fg_color=primary, hover_color=hover,
-                          command=self.request_elevation).pack(pady=(0, 10))
         tabs = ctk.CTkFrame(self.content, fg_color='#454545', corner_radius=7)
         tabs.pack(padx=15, pady=(0, 10))
         self.maintenance_tab_buttons = {}
@@ -1339,7 +1335,7 @@ class RaksToolKit(ctk.CTk):
         if self.running_task:
             return
         if not self.admin:
-            messagebox.showwarning('Administrator required', 'Restart as Administrator to run this task.')
+            messagebox.showwarning('Administrator required', 'Use Restart as Admin in the sidebar to run this task.')
             return
         description = {
             'Flush DNS Cache': 'Clear the Windows DNS resolver cache?',
