@@ -46,6 +46,10 @@ from modules.software_updates import check_updates, upgrade_all, upgrade_package
 from modules.system import REPAIR_COMMANDS, is_admin, relaunch_as_admin
 
 VERSION = '1.3.0-dev'
+EVENT_BATCH_LIMIT = 50
+EVENT_BATCH_SECONDS = 0.025
+EVENT_IDLE_DELAY_MS = 100
+EVENT_BACKLOG_DELAY_MS = 10
 ctk.set_appearance_mode('dark')
 ctk.set_default_color_theme('green')
 
@@ -54,6 +58,14 @@ def resource_path(relative_path):
     """Find bundled resources in PyInstaller and local development."""
     base_path = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
     return base_path / relative_path
+
+
+def _record_ui_failure(phase, exc):
+    # Never include event payloads, exception messages or paths in this log.
+    try:
+        record(f'UI {phase} failed ({type(exc).__name__}).')
+    except OSError:
+        pass
 
 
 class RaksToolKit(ctk.CTk):
@@ -1877,167 +1889,200 @@ class RaksToolKit(ctk.CTk):
             self.events.put(('error', f'Cleanup: {mode}', str(exc)))
 
     def process_events(self):
+        """Drain a bounded FIFO batch, then yield to Tk before continuing."""
+        delay = EVENT_IDLE_DELAY_MS
+        started = time.monotonic()
         try:
-            while True:
-                event = self.events.get_nowait()
-                if event[0] == 'app_update_result':
-                    self.finish_app_update_check(event[1], event[2])
-                elif event[0] == 'app_download_progress':
-                    self.app_download_progress = (event[1], event[2])
-                    self.render_app_update_status()
-                elif event[0] == 'app_download_staging':
-                    self.app_update_status = ('Preparing verified update...', '#e0b66a')
-                    self.render_app_update_status()
-                elif event[0] == 'app_download_result':
-                    self.finish_app_download(event[1], event[2], event[3])
-                elif event[0] == 'dashboard_result':
-                    _, system, volumes, error = event
-                    self.dashboard_busy = False
-                    self.render_dashboard(system, volumes, error)
-                elif event[0] == 'health_result':
-                    self.finish_health(event[1], event[2])
-                elif event[0] == 'storage_result':
-                    self.storage_busy = False
-                    self.render_storage(event[1])
-                elif event[0] == 'diagnostics_result':
-                    self.finish_diagnostics(event[1])
-                elif event[0] == 'event_view_result':
-                    self.finish_event_view(event[1], event[2])
-                elif event[0] == 'event_export_result':
-                    self.finish_event_export(event[1])
-                elif event[0] == 'report_export_result':
-                    self.finish_report_export(event[1])
-                elif event[0] == 'network_overview_result':
-                    _, data, error = event
-                    self.network_refreshing = False
-                    if data is not None:
-                        self.network_snapshot = data
-                    if self.current_page == 'Network':
-                        self.network_refresh_button.configure(state='normal')
-                        if error:
-                            self.network_status_label.configure(text=f'Unable to read network information: {error}')
+            for index in range(EVENT_BATCH_LIMIT):
+                if index and time.monotonic() - started >= EVENT_BATCH_SECONDS:
+                    delay = EVENT_BACKLOG_DELAY_MS
+                    break
+                try:
+                    event = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if event[0] == 'app_update_result':
+                        self.finish_app_update_check(event[1], event[2])
+                    elif event[0] == 'app_download_progress':
+                        self.app_download_progress = (event[1], event[2])
+                        self.render_app_update_status()
+                    elif event[0] == 'app_download_staging':
+                        self.app_update_status = ('Preparing verified update...', '#e0b66a')
+                        self.render_app_update_status()
+                    elif event[0] == 'app_download_result':
+                        self.finish_app_download(event[1], event[2], event[3])
+                    elif event[0] == 'dashboard_result':
+                        _, system, volumes, error = event
+                        self.dashboard_busy = False
+                        self.render_dashboard(system, volumes, error)
+                    elif event[0] == 'health_result':
+                        self.finish_health(event[1], event[2])
+                    elif event[0] == 'storage_result':
+                        self.storage_busy = False
+                        self.render_storage(event[1])
+                    elif event[0] == 'diagnostics_result':
+                        self.finish_diagnostics(event[1])
+                    elif event[0] == 'event_view_result':
+                        self.finish_event_view(event[1], event[2])
+                    elif event[0] == 'event_export_result':
+                        self.finish_event_export(event[1])
+                    elif event[0] == 'report_export_result':
+                        self.finish_report_export(event[1])
+                    elif event[0] == 'network_overview_result':
+                        _, data, error = event
+                        self.network_refreshing = False
+                        if data is not None:
+                            self.network_snapshot = data
+                        if self.current_page == 'Network':
+                            self.network_refresh_button.configure(state='normal')
+                            if error:
+                                self.network_status_label.configure(text=f'Unable to read network information: {error}')
+                            else:
+                                self.render_network_overview(data)
+                    elif event[0] == 'line':
+                        self.append_log(event[1])
+                    elif event[0] == 'winget_source_consent':
+                        self.running_task = None
+                        self.set_maintenance_status('WinGet source agreements required.', '#e0b66a')
+                        self.update_task_buttons()
+                        if messagebox.askyesno(
+                                'WinGet source agreements',
+                                'WinGet requires acceptance of its source agreements.\n\n'
+                                'Review the agreements in the maintenance output. The Microsoft Store '
+                                'terms are available at https://aka.ms/microsoft-store-terms-of-transaction. '
+                                'The Store source sends your two-letter geographic region to its service.\n\n'
+                                'Accept the WinGet source agreements and retry checking for updates?'):
+                            self.start_update_check(accept_source_agreements=True)
                         else:
-                            self.render_network_overview(data)
-                elif event[0] == 'line':
-                    self.append_log(event[1])
-                elif event[0] == 'winget_source_consent':
-                    self.running_task = None
-                    self.set_maintenance_status('WinGet source agreements required.', '#e0b66a')
-                    self.update_task_buttons()
-                    if messagebox.askyesno(
-                            'WinGet source agreements',
-                            'WinGet requires acceptance of its source agreements.\n\n'
-                            'Review the agreements in the maintenance output. The Microsoft Store '
-                            'terms are available at https://aka.ms/microsoft-store-terms-of-transaction. '
-                            'The Store source sends your two-letter geographic region to its service.\n\n'
-                            'Accept the WinGet source agreements and retry checking for updates?'):
-                        self.start_update_check(accept_source_agreements=True)
-                    else:
-                        self.append_log('Source agreements not accepted. Update check cancelled.')
-                        self.set_maintenance_status('Update check cancelled.', 'gray70')
-                elif event[0] == 'updates_result':
-                    _, code, parsed = event
-                    self.available_updates = parsed if code == 0 else None
-                    self.health_updates_at = (datetime.now(timezone.utc).isoformat()
-                                              if isinstance(self.available_updates, list) else None)
-                    if self.current_page == 'System Health':
-                        self.render_health()
-                    if self.available_updates is not None:
-                        valid_ids = {item[1] for item in self.available_updates}
-                        self.selected_update_ids.intersection_update(valid_ids)
-                    if code == 0 and parsed is None:
-                        self.append_log('Update table could not be parsed (possibly localized output). See raw winget output above.')
-                    self.render_available_updates()
-                    if self.current_page == 'Maintenance' and self.current_tab == 'Software Updates' and parsed is None:
-                        self.updates_count_label.configure(text='Table unavailable. See command output below.')
-                elif event[0] == 'done':
-                    _, task, code = event
-                    self.append_log(f'--- {task}: {"completed" if code == 0 else "failed"} (exit code {code}) ---')
-                    self.set_maintenance_status(
-                        f'{task}: completed successfully.' if code == 0 else f'{task}: failed (exit code {code}).',
-                        '#70c080' if code == 0 else '#f08080')
-                    self.running_task = None
-                    if source_agreements_required(code) and task in ('Check for Updates', 'Update All'):
-                        self.append_log('WinGet source agreements required. Run Check for Updates to review and accept them.')
-                    self.update_task_buttons()
-                elif event[0] == 'selected_upgrades_done':
-                    _, total, failures = event
-                    self.append_log(f'--- Update Selected: {total - failures}/{total} succeeded, {failures} failed ---')
-                    self.set_maintenance_status(
-                        f'Update Selected: {total - failures}/{total} succeeded. Run Check for Updates to refresh the list.',
-                        '#70c080' if failures == 0 else '#f08080')
-                    self.running_task = None
-                    self.selected_update_ids.clear()
-                    self.available_updates = None  # Never show stale results after installation.
-                    self.render_available_updates()
-                    self.update_task_buttons()
-                elif event[0] == 'cleanup_done':
-                    _, mode, selected, result = event
-                    self.cleanup_scan = (selected, result) if mode == 'scan' else None
-                    for name, values in result.items():
-                        count, size = values[:2]
-                        skipped = f', skipped: {values[2]}' if len(values) > 2 else ''
-                        self.append_log(f'{name}: {count} files, {size / 1048576:.2f} MiB{skipped}')
-                    self.append_log('Dry run only; no files deleted.' if mode == 'dry' else
-                                    'Scan finished.' if mode == 'scan' else 'Cleanup finished.')
-                    self.set_maintenance_status(
-                        'Cleanup scan completed.' if mode == 'scan' else
-                        'Dry run completed; no files deleted.' if mode == 'dry' else
-                        'Cleanup completed.', '#70c080')
-                    self.running_task = None
-                    self.update_task_buttons()
-                elif event[0] == 'gaming_data':
-                    self.gaming_busy = False
-                    _, gpu, games = event
-                    if self.current_page == 'Gaming':
-                        self.gaming_status.configure(text='Gaming diagnostics updated.')
-                        self.update_gpu_cards(gpu)
-                        text = '; '.join(f'{name} (PID {pid}, {mib} MiB RAM)' for name, pid, mib in games)
-                        self.games_label.configure(text=self.display_text('Known running games: ' + (text or 'None detected')))
-                elif event[0] == 'gaming_error':
-                    if event[1].startswith('Power plans:'):
+                            self.append_log('Source agreements not accepted. Update check cancelled.')
+                            self.set_maintenance_status('Update check cancelled.', 'gray70')
+                    elif event[0] == 'updates_result':
+                        _, code, parsed = event
+                        self.available_updates = parsed if code == 0 else None
+                        self.health_updates_at = (datetime.now(timezone.utc).isoformat()
+                                                  if isinstance(self.available_updates, list) else None)
+                        if self.current_page == 'System Health':
+                            self.render_health()
+                        if self.available_updates is not None:
+                            valid_ids = {item[1] for item in self.available_updates}
+                            self.selected_update_ids.intersection_update(valid_ids)
+                        if code == 0 and parsed is None:
+                            self.append_log('Update table could not be parsed (possibly localized output). See raw winget output above.')
+                        self.render_available_updates()
+                        if self.current_page == 'Maintenance' and self.current_tab == 'Software Updates' and parsed is None:
+                            self.updates_count_label.configure(text='Table unavailable. See command output below.')
+                    elif event[0] == 'done':
+                        _, task, code = event
+                        self.running_task = None
+                        self.set_maintenance_status(
+                            f'{task}: completed successfully.' if code == 0 else f'{task}: failed (exit code {code}).',
+                            '#70c080' if code == 0 else '#f08080')
+                        self.append_log(f'--- {task}: {"completed" if code == 0 else "failed"} (exit code {code}) ---')
+                        if source_agreements_required(code) and task in ('Check for Updates', 'Update All'):
+                            self.append_log('WinGet source agreements required. Run Check for Updates to review and accept them.')
+                        self.update_task_buttons()
+                    elif event[0] == 'selected_upgrades_done':
+                        _, total, failures = event
+                        self.running_task = None
+                        self.selected_update_ids.clear()
+                        self.available_updates = None  # Never show stale results after installation.
+                        self.set_maintenance_status(
+                            f'Update Selected: {total - failures}/{total} succeeded. Run Check for Updates to refresh the list.',
+                            '#70c080' if failures == 0 else '#f08080')
+                        self.append_log(f'--- Update Selected: {total - failures}/{total} succeeded, {failures} failed ---')
+                        self.render_available_updates()
+                        self.update_task_buttons()
+                    elif event[0] == 'cleanup_done':
+                        _, mode, selected, result = event
+                        self.running_task = None
+                        self.cleanup_scan = (selected, result) if mode == 'scan' else None
+                        self.set_maintenance_status(
+                            'Cleanup scan completed.' if mode == 'scan' else
+                            'Dry run completed; no files deleted.' if mode == 'dry' else
+                            'Cleanup completed.', '#70c080')
+                        for name, values in result.items():
+                            count, size = values[:2]
+                            skipped = f', skipped: {values[2]}' if len(values) > 2 else ''
+                            self.append_log(f'{name}: {count} files, {size / 1048576:.2f} MiB{skipped}')
+                        self.append_log('Dry run only; no files deleted.' if mode == 'dry' else
+                                        'Scan finished.' if mode == 'scan' else 'Cleanup finished.')
+                        self.update_task_buttons()
+                    elif event[0] == 'gaming_data':
+                        self.gaming_busy = False
+                        _, gpu, games = event
+                        if self.current_page == 'Gaming':
+                            self.gaming_status.configure(text='Gaming diagnostics updated.')
+                            self.update_gpu_cards(gpu)
+                            text = '; '.join(f'{name} (PID {pid}, {mib} MiB RAM)' for name, pid, mib in games)
+                            self.games_label.configure(text=self.display_text('Known running games: ' + (text or 'None detected')))
+                    elif event[0] == 'gaming_error':
+                        if event[1].startswith('Power plans:'):
+                            self.power_plan_refresh_busy = False
+                            self.set_power_plan_status(f'{event[1]}', '#f08080')
+                            self.update_power_plan_buttons()
+                        else:
+                            self.gaming_busy = False
+                        if self.current_page == 'Gaming':
+                            self.gaming_status.configure(text=self.display_text(f'Diagnostics: {event[1]}'))
+                    elif event[0] == 'latency':
+                        if self.current_page == 'Gaming':
+                            self.latency_label.configure(text=self.display_text(f'TCP latency: {event[1]}'))
+                    elif event[0] == 'power_plans':
                         self.power_plan_refresh_busy = False
-                        self.set_power_plan_status(f'{event[1]}', '#f08080')
+                        plans = event[1]
+                        self.gaming_plans = {f'{name} [{guid[:8]}]': guid for guid, name, active in plans}
+                        if self.current_page == 'Gaming':
+                            labels = list(self.gaming_plans) or ['No power plans found']
+                            self.power_plan_menu.configure(values=labels)
+                            active = next((f'{name} [{guid[:8]}]' for guid, name, is_active in plans if is_active), labels[0])
+                            self.power_plan_menu.set(active)
+                        self.set_power_plan_status(
+                            'Power plans refreshed.' if plans else 'No power plans found.',
+                            '#70c080' if plans else '#f08080')
+                        self.update_power_plan_buttons()
+                    elif event[0] == 'power_applied':
+                        self.running_task = None
+                        self.set_power_plan_status('Power plan activated successfully.', '#70c080')
+                        self.append_log('--- Power plan activated successfully ---')
+                        self.update_task_buttons()
+                        self.start_power_plan_refresh()
+                    elif event[0] == 'error':
+                        _, task, error = event
+                        self.running_task = None
+                        self.set_maintenance_status(f'{task}: failed. Check the log for details.', '#f08080')
+                        if task == 'Change power plan':
+                            self.set_power_plan_status(f'Power plan change failed: {error}', '#f08080')
+                        self.append_log(f'ERROR ({task}): {error}')
+                        self.update_task_buttons()
                         self.update_power_plan_buttons()
                     else:
-                        self.gaming_busy = False
-                    if self.current_page == 'Gaming':
-                        self.gaming_status.configure(text=self.display_text(f'Diagnostics: {event[1]}'))
-                elif event[0] == 'latency':
-                    if self.current_page == 'Gaming':
-                        self.latency_label.configure(text=self.display_text(f'TCP latency: {event[1]}'))
-                elif event[0] == 'power_plans':
-                    self.power_plan_refresh_busy = False
-                    plans = event[1]
-                    self.gaming_plans = {f'{name} [{guid[:8]}]': guid for guid, name, active in plans}
-                    if self.current_page == 'Gaming':
-                        labels = list(self.gaming_plans) or ['No power plans found']
-                        self.power_plan_menu.configure(values=labels)
-                        active = next((f'{name} [{guid[:8]}]' for guid, name, is_active in plans if is_active), labels[0])
-                        self.power_plan_menu.set(active)
-                    self.set_power_plan_status(
-                        'Power plans refreshed.' if plans else 'No power plans found.',
-                        '#70c080' if plans else '#f08080')
-                    self.update_power_plan_buttons()
-                elif event[0] == 'power_applied':
-                    self.append_log('--- Power plan activated successfully ---')
-                    self.set_power_plan_status('Power plan activated successfully.', '#70c080')
-                    self.running_task = None
-                    self.update_task_buttons()
-                    self.start_power_plan_refresh()
-                elif event[0] == 'error':
-                    _, task, error = event
-                    self.append_log(f'ERROR ({task}): {error}')
-                    self.set_maintenance_status(f'{task}: failed. Check the log for details.', '#f08080')
-                    if task == 'Change power plan':
-                        self.set_power_plan_status(f'Power plan change failed: {error}', '#f08080')
-                    self.running_task = None
-                    self.update_task_buttons()
-                    self.update_power_plan_buttons()
-        except queue.Empty:
-            pass
-        self.refresh_app_install_button()
-        self.after(100, self.process_events)
+                        raise ValueError('Unknown UI event')
+                except Exception as exc:
+                    _record_ui_failure('event dispatch', exc)
+                    # Only recover controls for confirmed terminal maintenance events.
+                    # Never unlock a running worker in response to a progress/UI error.
+                    if (isinstance(event, tuple) and event and event[0] in
+                            ('done', 'error', 'selected_upgrades_done', 'cleanup_done',
+                             'power_applied', 'winget_source_consent')
+                            and self.running_task is None):
+                        for refresh in (self.update_task_buttons, self.update_power_plan_buttons):
+                            try:
+                                refresh()
+                            except Exception as refresh_exc:
+                                _record_ui_failure('task control recovery', refresh_exc)
+            else:
+                delay = EVENT_BACKLOG_DELAY_MS
+            try:
+                self.refresh_app_install_button()
+            except Exception as exc:
+                _record_ui_failure('install button refresh', exc)
+        finally:
+            # Always rearm, including when a UI handler or button refresh fails.
+            try:
+                self.after(delay, self.process_events)
+            except TclError:
+                pass  # The root window may already have been destroyed.
 
 
 if __name__ == '__main__':
