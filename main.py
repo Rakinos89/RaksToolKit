@@ -24,6 +24,10 @@ from modules.disk_health import disk_health_snapshot
 from modules.diagnostics_view import collect_diagnostics, diagnostics_cards, diagnostics_status
 from modules.report_export import (effective_report_privacy, export_report_worker,
                                    report_export_message, report_filename, report_path)
+from modules.event_view import (LOG_CHOICES, SEVERITY_CHOICES, TIME_CHOICES, LIMIT_CHOICES,
+                                DEFAULT_CHOICES, COLORS, query_options, collect_events,
+                                failed_snapshot, matches_privacy, event_status, event_page,
+                                event_timestamp, event_details)
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
@@ -103,6 +107,10 @@ class RaksToolKit(ctk.CTk):
         self.storage_busy = False
         self.diagnostics_busy = False
         self.diagnostics_snapshot = None
+        self.event_view_busy = False
+        self.event_view_snapshot = None
+        self.event_view_page = 0
+        self.event_choices = DEFAULT_CHOICES
         self.report_export_busy = False
         self.report_export_status = ('', 'gray70')
         self.network_refreshing = False
@@ -132,9 +140,9 @@ class RaksToolKit(ctk.CTk):
             ctk.CTkButton(self.sidebar, text='Restart as Admin', height=39,
                           command=self.request_elevation).pack(
                               side='bottom', fill='x', padx=16, pady=(5, 16))
-        for name in ('Dashboard', 'Storage', 'Diagnostics', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
-            ctk.CTkButton(self.sidebar, text=name, height=39,
-                          command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=5)
+        for name in ('Dashboard', 'Storage', 'Diagnostics', 'Event Viewer', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
+            ctk.CTkButton(self.sidebar, text=name, height=36,
+                          command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=4)
 
         self.content = ctk.CTkFrame(self)
         self.content.grid(row=0, column=1, padx=15, pady=15, sticky='nsew')
@@ -160,6 +168,8 @@ class RaksToolKit(ctk.CTk):
             self.build_storage()
         elif page == 'Diagnostics':
             self.build_diagnostics()
+        elif page == 'Event Viewer':
+            self.build_event_view()
         elif page == 'Maintenance':
             self.build_maintenance()
         elif page == 'Gaming':
@@ -396,6 +406,138 @@ class RaksToolKit(ctk.CTk):
         self.report_export_busy = False
         self.report_export_status = report_export_message(status)
         self.update_report_export_controls()
+
+    def build_event_view(self):
+        filters = ctk.CTkFrame(self.content, fg_color='transparent')
+        filters.pack(pady=(0, 3))
+        self.event_filter_menus = []
+        for index, choices in enumerate((LOG_CHOICES, SEVERITY_CHOICES,
+                                         TIME_CHOICES, LIMIT_CHOICES)):
+            menu = ctk.CTkOptionMenu(filters, values=list(choices), width=140)
+            menu.set(self.event_choices[index])
+            menu.grid(row=index // 2, column=index % 2, padx=4, pady=3)
+            self.event_filter_menus.append(menu)
+        self.event_refresh_button = ctk.CTkButton(
+            self.content, text='Load Events', command=self.refresh_event_view)
+        self.event_refresh_button.pack(pady=3)
+        privacy_text = ('Privacy Mode: event messages hidden.' if self.privacy_mode
+                        else 'Event messages may contain private information.')
+        ctk.CTkLabel(self.content, text=privacy_text, text_color='gray70',
+                     wraplength=320).pack(pady=(2, 0))
+        self.event_status_label = ctk.CTkLabel(
+            self.content, text='', wraplength=400, text_color='gray70')
+        self.event_status_label.pack(padx=8, pady=(0, 3))
+
+        # Reserve the details and paginator first so they remain visible
+        # while the event list grows or the window is resized.
+        self.event_detail_box = ctk.CTkTextbox(self.content, height=115, wrap='word')
+        self.event_detail_box.pack(side='bottom', fill='x', padx=12, pady=(0, 10))
+        self.event_detail_box.configure(state='disabled')
+        pager = ctk.CTkFrame(self.content, fg_color='transparent')
+        pager.pack(side='bottom', pady=4)
+        self.event_prev = ctk.CTkButton(pager, text='Previous', width=85,
+                                       command=lambda: self.change_event_page(-1))
+        self.event_prev.pack(side='left', padx=4)
+        self.event_page_label = ctk.CTkLabel(pager, text='Page 1 / 1', width=90)
+        self.event_page_label.pack(side='left')
+        self.event_next = ctk.CTkButton(pager, text='Next', width=85,
+                                       command=lambda: self.change_event_page(1))
+        self.event_next.pack(side='left', padx=4)
+        self.event_list = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        self.event_list.pack(fill='both', expand=True, padx=12, pady=(0, 4))
+        self.set_event_details('Select Details on an event to inspect it.')
+        if self.event_view_busy:
+            self.event_status_label.configure(text='Reading Windows events...')
+            self.update_event_controls()
+        elif self.event_view_snapshot is None:
+            self.refresh_event_view()
+        else:
+            self.render_event_view()
+
+    def set_event_details(self, text):
+        self.event_detail_box.configure(state='normal')
+        self.event_detail_box.delete('1.0', 'end')
+        self.event_detail_box.insert('1.0', text)
+        self.event_detail_box.configure(state='disabled')
+
+    def refresh_event_view(self):
+        if self.current_page != 'Event Viewer' or self.event_view_busy:
+            return
+        self.event_choices = tuple(menu.get() for menu in self.event_filter_menus)
+        options = query_options(self.event_choices, self.privacy_mode)
+        self.event_view_busy = True
+        self.event_view_snapshot = None
+        self.event_view_page = 0
+        self.event_status_label.configure(text='Reading Windows events...', text_color='gray70')
+        for child in self.event_list.winfo_children():
+            child.destroy()
+        self.set_event_details('Reading Windows events...')
+        self.update_event_controls()
+        try:
+            threading.Thread(target=collect_events, args=(self.events, options),
+                             daemon=True).start()
+        except RuntimeError:
+            self.finish_event_view(options, failed_snapshot(options))
+
+    def finish_event_view(self, options, snapshot):
+        self.event_view_busy = False
+        # A query started with Privacy Mode off must not be cached or
+        # displayed after the user enables it in Settings.
+        if not matches_privacy(options, self.privacy_mode):
+            self.event_view_snapshot = None
+            if self.current_page == 'Event Viewer':
+                self.refresh_event_view()
+            return
+        self.event_view_snapshot = snapshot
+        if self.current_page == 'Event Viewer':
+            self.render_event_view()
+
+    def update_event_controls(self):
+        if self.current_page != 'Event Viewer':
+            return
+        state = 'disabled' if self.event_view_busy else 'normal'
+        for control in (*self.event_filter_menus, self.event_refresh_button):
+            control.configure(state=state)
+        entries = (self.event_view_snapshot or {}).get('events', [])
+        _, page, pages = event_page(entries, self.event_view_page)
+        self.event_page_label.configure(text=f'Page {page + 1} / {pages}')
+        self.event_prev.configure(state='normal' if not self.event_view_busy and page > 0 else 'disabled')
+        self.event_next.configure(state='normal' if not self.event_view_busy and page + 1 < pages else 'disabled')
+
+    def change_event_page(self, delta):
+        if self.current_page != 'Event Viewer' or self.event_view_busy or not self.event_view_snapshot:
+            return
+        self.event_view_page += delta
+        self.render_event_view()
+
+    def render_event_view(self):
+        if self.current_page != 'Event Viewer' or self.event_view_snapshot is None:
+            return
+        snapshot = self.event_view_snapshot
+        status, color = event_status(snapshot)
+        self.event_status_label.configure(text=status, text_color=color)
+        for child in self.event_list.winfo_children():
+            child.destroy()
+        entries, self.event_view_page, _ = event_page(snapshot.get('events', []), self.event_view_page)
+        self.set_event_details('Select Details on an event to inspect it.' if entries
+                               else 'No event details to display.')
+        for entry in entries:
+            row = ctk.CTkFrame(self.event_list, corner_radius=8)
+            row.pack(fill='x', padx=3, pady=3)
+            severity = entry.get('severity', 'Unknown')
+            ctk.CTkButton(row, text='Details', width=68,
+                          command=lambda e=entry: self.set_event_details(
+                              event_details(e, self.privacy_mode))).pack(side='right', padx=6, pady=5)
+            ctk.CTkLabel(row, text=f"{severity} • {entry['log']} • ID {entry['event_id']}",
+                         text_color=COLORS.get(severity, 'gray70'),
+                         font=('Segoe UI', 13, 'bold')).pack(anchor='w', padx=8, pady=(5, 0))
+            source = entry.get('source') or 'Unknown source'
+            if len(source) > 48:
+                source = source[:45] + '...'
+            ctk.CTkLabel(row, text=source, anchor='w', wraplength=250).pack(anchor='w', padx=8)
+            ctk.CTkLabel(row, text=event_timestamp(entry), text_color='gray70').pack(
+                anchor='w', padx=8, pady=(0, 4))
+        self.update_event_controls()
 
     def build_storage(self):
         ctk.CTkLabel(self.content, text='Physical Drive Health (read-only)',
@@ -635,7 +777,8 @@ class RaksToolKit(ctk.CTk):
                                      self.gaming_busy, self.power_plan_refresh_busy,
                                      self.network_refreshing,
                                      getattr(self, 'diagnostics_busy', False),
-                                     getattr(self, 'report_export_busy', False))):
+                                     getattr(self, 'report_export_busy', False),
+                                     getattr(self, 'event_view_busy', False))):
             return 'Wait for active background tasks to finish.'
         if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
             return 'Installation requires the packaged Windows application.'
@@ -827,6 +970,9 @@ class RaksToolKit(ctk.CTk):
             if self.privacy_mode: self.privacy_switch.select()
             else: self.privacy_switch.deselect()
             return
+        if enabled != self.privacy_mode:
+            self.event_view_snapshot = None
+            self.event_view_page = 0
         self.privacy_mode=enabled
         self.show_page('Settings')
 
@@ -1512,6 +1658,8 @@ class RaksToolKit(ctk.CTk):
                     self.render_storage(event[1])
                 elif event[0] == 'diagnostics_result':
                     self.finish_diagnostics(event[1])
+                elif event[0] == 'event_view_result':
+                    self.finish_event_view(event[1], event[2])
                 elif event[0] == 'report_export_result':
                     self.finish_report_export(event[1])
                 elif event[0] == 'network_overview_result':
