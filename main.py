@@ -21,6 +21,7 @@ from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
 from modules.disk_health import disk_health_snapshot
+from modules.diagnostics_view import collect_diagnostics, diagnostics_cards, diagnostics_status
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
@@ -98,6 +99,8 @@ class RaksToolKit(ctk.CTk):
         self.dashboard_sampler = DashboardSampler()
         self.hardware_history = HardwareHistory()
         self.storage_busy = False
+        self.diagnostics_busy = False
+        self.diagnostics_snapshot = None
         self.network_refreshing = False
         self.network_snapshot = None
         self.app_update_busy = False
@@ -119,7 +122,7 @@ class RaksToolKit(ctk.CTk):
         ctk.CTkLabel(self.sidebar, text='RaksToolKit', font=('Segoe UI', 25, 'bold')).pack(pady=(28, 4))
         ctk.CTkLabel(self.sidebar, text=f'v{VERSION}  •  ' + ('Administrator' if self.admin else 'Standard user'),
                      text_color='#70c080' if self.admin else '#e0b66a').pack(pady=(0, 28))
-        for name in ('Dashboard', 'Storage', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
+        for name in ('Dashboard', 'Storage', 'Diagnostics', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
             ctk.CTkButton(self.sidebar, text=name, height=39,
                           command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=5)
 
@@ -145,6 +148,8 @@ class RaksToolKit(ctk.CTk):
             self.update_dashboard()
         elif page == 'Storage':
             self.build_storage()
+        elif page == 'Diagnostics':
+            self.build_diagnostics()
         elif page == 'Maintenance':
             self.build_maintenance()
         elif page == 'Gaming':
@@ -227,6 +232,78 @@ class RaksToolKit(ctk.CTk):
 
     def display_text(self, value):
         return redact(value, self.privacy_mode)
+
+    def build_diagnostics(self):
+        ctk.CTkLabel(self.content, text='System and hardware information (read-only)',
+                     text_color='gray70', wraplength=300).pack(pady=(0, 8))
+        self.diagnostics_refresh_button = ctk.CTkButton(
+            self.content, text='Refresh Diagnostics', command=self.refresh_diagnostics)
+        self.diagnostics_refresh_button.pack(pady=5)
+        self.diagnostics_status_label = ctk.CTkLabel(
+            self.content, text='Reading system information...', text_color='gray70',
+            wraplength=300, justify='left')
+        self.diagnostics_status_label.pack(padx=12, pady=8)
+        self.diagnostics_panel = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        self.diagnostics_panel.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        if self.diagnostics_busy:
+            self.diagnostics_refresh_button.configure(state='disabled')
+            self.diagnostics_status_label.configure(text='Reading system information...',
+                                                    text_color='gray70')
+        elif self.diagnostics_snapshot is None:
+            self.refresh_diagnostics()
+        else:
+            self.render_diagnostics(self.diagnostics_snapshot)
+
+    def refresh_diagnostics(self):
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy:
+            return
+        self.diagnostics_busy = True
+        self.diagnostics_refresh_button.configure(state='disabled')
+        self.diagnostics_status_label.configure(text='Reading system information...',
+                                                text_color='gray70')
+        for child in self.diagnostics_panel.winfo_children():
+            child.destroy()
+        try:
+            threading.Thread(target=collect_diagnostics, args=(self.events,), daemon=True).start()
+        except RuntimeError:
+            self.finish_diagnostics({'status': 'unavailable', 'sections': {}})
+
+    def finish_diagnostics(self, snapshot):
+        self.diagnostics_busy = False
+        self.diagnostics_snapshot = snapshot
+        if self.current_page == 'Diagnostics':
+            self.render_diagnostics(snapshot)
+
+    def render_diagnostics(self, snapshot):
+        if self.current_page != 'Diagnostics':
+            return
+        self.diagnostics_refresh_button.configure(state='normal')
+        status, color = diagnostics_status(snapshot)
+        self.diagnostics_status_label.configure(text=status, text_color=color)
+        for child in self.diagnostics_panel.winfo_children():
+            child.destroy()
+        for title, groups, reason in diagnostics_cards(snapshot):
+            card = ctk.CTkFrame(self.diagnostics_panel, corner_radius=12)
+            card.pack(fill='x', padx=6, pady=6)
+            ctk.CTkLabel(card, text=title, font=('Segoe UI', 18, 'bold'),
+                         wraplength=300, justify='left').pack(anchor='w', padx=14, pady=(12, 6))
+            if reason:
+                ctk.CTkLabel(card, text=reason, text_color='gray70',
+                             wraplength=300, justify='left').pack(anchor='w', padx=14, pady=(0, 10))
+                if not self.admin and title in ('Secure Boot', 'Trusted Platform Module (TPM)'):
+                    ctk.CTkLabel(card, text='Administrator access may be required.',
+                                 text_color='#e0b66a', wraplength=300, justify='left').pack(
+                                     anchor='w', padx=14, pady=(0, 10))
+                continue
+            for heading, rows in groups:
+                if heading:
+                    ctk.CTkLabel(card, text=heading, font=('Segoe UI', 13, 'bold'),
+                                 text_color='gray70').pack(anchor='w', padx=14, pady=(6, 2))
+                for label, value in rows:
+                    ctk.CTkLabel(card, text=f'{label}: {self.display_text(value)}',
+                                 anchor='w', justify='left', wraplength=300).pack(
+                                     anchor='w', padx=14, pady=2)
+            ctk.CTkFrame(card, height=8, fg_color='transparent').pack(fill='x')
 
     def build_storage(self):
         ctk.CTkLabel(self.content, text='Physical Drive Health (read-only)',
@@ -467,7 +544,8 @@ class RaksToolKit(ctk.CTk):
             return 'Download and prepare an update first.'
         if self.running_task or any((self.dashboard_busy, self.storage_busy,
                                      self.gaming_busy, self.power_plan_refresh_busy,
-                                     self.network_refreshing)):
+                                     self.network_refreshing,
+                                     getattr(self, 'diagnostics_busy', False))):
             return 'Wait for active background tasks to finish.'
         if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
             return 'Installation requires the packaged Windows application.'
@@ -1343,6 +1421,8 @@ class RaksToolKit(ctk.CTk):
                 elif event[0] == 'storage_result':
                     self.storage_busy = False
                     self.render_storage(event[1])
+                elif event[0] == 'diagnostics_result':
+                    self.finish_diagnostics(event[1])
                 elif event[0] == 'network_overview_result':
                     _, data, error = event
                     self.network_refreshing = False
