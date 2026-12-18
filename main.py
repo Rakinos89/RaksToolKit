@@ -1,5 +1,6 @@
 """RaksToolKit: Windows dashboard, maintenance and gaming tools."""
 import os
+from datetime import datetime, timezone
 import platform
 import queue
 import shutil
@@ -8,7 +9,7 @@ import sys
 from pathlib import Path
 import subprocess
 import threading
-from tkinter import TclError, messagebox
+from tkinter import TclError, filedialog, messagebox
 
 import customtkinter as ctk
 import psutil
@@ -21,18 +22,34 @@ from modules.activity import LOG_PATH, read_recent, record
 from modules.privacy import load_privacy, save_privacy, redact
 from modules.appearance import ACCENTS, DEFAULT_ACCENT, load_accent, save_accent, accent_text_color
 from modules.disk_health import disk_health_snapshot
+from modules.diagnostics_view import collect_diagnostics, diagnostics_cards, diagnostics_status
+from modules.report_export import (effective_report_privacy, export_report_worker,
+                                   report_export_message, report_filename, report_path)
+from modules.event_view import (LOG_CHOICES, SEVERITY_CHOICES, TIME_CHOICES, LIMIT_CHOICES,
+                                DEFAULT_CHOICES, COLORS, query_options, collect_events,
+                                failed_snapshot, matches_privacy, event_status, event_page,
+                                event_timestamp, event_details)
+from modules.event_export import (can_export_events, effective_event_privacy, event_export_filename,
+                                  event_export_path, export_event_worker, event_export_message)
+from modules.health_view import (STATUS as HEALTH_STATUS, collect_health, health_display,
+                                 unavailable_health, utc_label)
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
 from modules.hardware_format import format_system, format_volume, format_percent
-from modules.gaming import gpu_info, game_processes, power_plans, activate_power_plan, tcp_latency
+from modules.gpu_monitor import GPUSampler
+from modules.gaming import game_processes, power_plans, activate_power_plan, tcp_latency
 from modules.cleanup import locations, scan, clean
 from modules.network import flush_dns
 from modules.network_overview import get_network_overview
 from modules.software_updates import check_updates, upgrade_all, upgrade_package, parse_upgrade_table, source_agreements_required
 from modules.system import REPAIR_COMMANDS, is_admin, relaunch_as_admin
 
-VERSION = '1.3.0-dev'
+VERSION = '1.3.0'
+EVENT_BATCH_LIMIT = 50
+EVENT_BATCH_SECONDS = 0.025
+EVENT_IDLE_DELAY_MS = 100
+EVENT_BACKLOG_DELAY_MS = 10
 ctk.set_appearance_mode('dark')
 ctk.set_default_color_theme('green')
 
@@ -41,6 +58,14 @@ def resource_path(relative_path):
     """Find bundled resources in PyInstaller and local development."""
     base_path = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
     return base_path / relative_path
+
+
+def _record_ui_failure(phase, exc):
+    # Never include event payloads, exception messages or paths in this log.
+    try:
+        record(f'UI {phase} failed ({type(exc).__name__}).')
+    except OSError:
+        pass
 
 
 class RaksToolKit(ctk.CTk):
@@ -86,9 +111,14 @@ class RaksToolKit(ctk.CTk):
         self.task_buttons = []
         self.maintenance_tab_buttons = {}
         self.available_updates = None
+        self.health_updates_at = None
+        self.health_busy = False
+        self.health_snapshot = None
+        self.health_error = False
         self.selected_update_ids = set()
         self.refresh_after_selected = False
         self.gaming_busy = False
+        self.gpu_sampler = GPUSampler()
         self.gaming_plans = {}
         self.power_plan_status = ('Power plan: Ready.', 'gray70')
         self.power_plan_refresh_busy = False
@@ -98,6 +128,16 @@ class RaksToolKit(ctk.CTk):
         self.dashboard_sampler = DashboardSampler()
         self.hardware_history = HardwareHistory()
         self.storage_busy = False
+        self.diagnostics_busy = False
+        self.diagnostics_snapshot = None
+        self.event_view_busy = False
+        self.event_export_busy = False
+        self.event_export_status = ('', 'gray70')
+        self.event_view_snapshot = None
+        self.event_view_page = 0
+        self.event_choices = DEFAULT_CHOICES
+        self.report_export_busy = False
+        self.report_export_status = ('', 'gray70')
         self.network_refreshing = False
         self.network_snapshot = None
         self.app_update_busy = False
@@ -116,12 +156,18 @@ class RaksToolKit(ctk.CTk):
         self.sidebar = ctk.CTkFrame(self, width=205, corner_radius=0)
         self.sidebar.grid(row=0, column=0, sticky='nsew')
         self.sidebar.grid_propagate(False)
-        ctk.CTkLabel(self.sidebar, text='RaksToolKit', font=('Segoe UI', 25, 'bold')).pack(pady=(28, 4))
+        ctk.CTkLabel(self.sidebar, text='RaksToolKit', font=('Segoe UI', 25, 'bold')).pack(pady=(22, 4))
         ctk.CTkLabel(self.sidebar, text=f'v{VERSION}  •  ' + ('Administrator' if self.admin else 'Standard user'),
-                     text_color='#70c080' if self.admin else '#e0b66a').pack(pady=(0, 28))
-        for name in ('Dashboard', 'Storage', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
-            ctk.CTkButton(self.sidebar, text=name, height=39,
-                          command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=5)
+                     text_color='#70c080' if self.admin else '#e0b66a').pack(pady=(0, 20))
+        # Reserve the footer before packing the page navigation so the
+        # shared elevation control stays anchored to the bottom.
+        if not self.admin:
+            ctk.CTkButton(self.sidebar, text='Restart as Admin', height=39,
+                          command=self.request_elevation).pack(
+                              side='bottom', fill='x', padx=16, pady=(5, 16))
+        for name in ('Dashboard', 'System Health', 'Storage', 'Diagnostics', 'Event Viewer', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
+            ctk.CTkButton(self.sidebar, text=name, height=34,
+                          command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=3)
 
         self.content = ctk.CTkFrame(self)
         self.content.grid(row=0, column=1, padx=15, pady=15, sticky='nsew')
@@ -143,8 +189,14 @@ class RaksToolKit(ctk.CTk):
         if page == 'Dashboard':
             self.build_dashboard()
             self.update_dashboard()
+        elif page == 'System Health':
+            self.build_health()
         elif page == 'Storage':
             self.build_storage()
+        elif page == 'Diagnostics':
+            self.build_diagnostics()
+        elif page == 'Event Viewer':
+            self.build_event_view()
         elif page == 'Maintenance':
             self.build_maintenance()
         elif page == 'Gaming':
@@ -228,6 +280,489 @@ class RaksToolKit(ctk.CTk):
     def display_text(self, value):
         return redact(value, self.privacy_mode)
 
+    def build_diagnostics(self):
+        ctk.CTkLabel(self.content, text='System and hardware information (read-only)',
+                     text_color='gray70', wraplength=300).pack(pady=(0, 8))
+        self.diagnostics_refresh_button = ctk.CTkButton(
+            self.content, text='Refresh Diagnostics', command=self.refresh_diagnostics)
+        self.diagnostics_refresh_button.pack(pady=5)
+        self.diagnostics_status_label = ctk.CTkLabel(
+            self.content, text='Reading system information...', text_color='gray70',
+            wraplength=300, justify='left')
+        self.diagnostics_status_label.pack(padx=12, pady=8)
+        report_controls = ctk.CTkFrame(self.content, corner_radius=10)
+        report_controls.pack(fill='x', padx=18, pady=(0, 8))
+        ctk.CTkLabel(report_controls, text='Export System Report',
+                     font=('Segoe UI', 15, 'bold')).pack(pady=(8, 4))
+        self.report_privacy_checkbox = ctk.CTkCheckBox(
+            report_controls, text='Privacy-filter report')
+        self.report_privacy_checkbox.pack(pady=(0, 4))
+        self.report_privacy_checkbox.select()
+        ctk.CTkLabel(report_controls, text='Includes health overview. Hardware details remain visible.',
+                     text_color='gray70', wraplength=250).pack(pady=(0, 4))
+        report_buttons = ctk.CTkFrame(report_controls, fg_color='transparent')
+        report_buttons.pack(pady=(0, 6))
+        self.report_txt_button = ctk.CTkButton(
+            report_buttons, text='Export TXT', width=110,
+            command=lambda: self.start_report_export('txt'))
+        self.report_txt_button.pack(side='left', padx=4)
+        self.report_json_button = ctk.CTkButton(
+            report_buttons, text='Export JSON', width=110,
+            command=lambda: self.start_report_export('json'))
+        self.report_json_button.pack(side='left', padx=4)
+        self.report_export_label = ctk.CTkLabel(
+            report_controls, text='', wraplength=280, justify='left')
+        self.report_export_label.pack(padx=8, pady=(0, 4))
+        self.diagnostics_panel = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        self.diagnostics_panel.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        if self.diagnostics_busy:
+            self.diagnostics_refresh_button.configure(state='disabled')
+            self.diagnostics_status_label.configure(text='Reading system information...',
+                                                    text_color='gray70')
+        elif self.diagnostics_snapshot is None:
+            self.refresh_diagnostics()
+        else:
+            self.render_diagnostics(self.diagnostics_snapshot)
+        self.update_report_export_controls()
+
+    def refresh_diagnostics(self):
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy or self.report_export_busy:
+            return
+        self.diagnostics_busy = True
+        self.update_report_export_controls()
+        self.diagnostics_refresh_button.configure(state='disabled')
+        self.diagnostics_status_label.configure(text='Reading system information...',
+                                                text_color='gray70')
+        for child in self.diagnostics_panel.winfo_children():
+            child.destroy()
+        try:
+            threading.Thread(target=collect_diagnostics, args=(self.events,), daemon=True).start()
+        except RuntimeError:
+            self.finish_diagnostics({'status': 'unavailable', 'sections': {}})
+
+    def finish_diagnostics(self, snapshot):
+        self.diagnostics_busy = False
+        self.diagnostics_snapshot = snapshot
+        if self.current_page == 'Diagnostics':
+            self.render_diagnostics(snapshot)
+            self.update_report_export_controls()
+
+    def render_diagnostics(self, snapshot):
+        if self.current_page != 'Diagnostics':
+            return
+        self.diagnostics_refresh_button.configure(state='normal')
+        status, color = diagnostics_status(snapshot)
+        self.diagnostics_status_label.configure(text=status, text_color=color)
+        for child in self.diagnostics_panel.winfo_children():
+            child.destroy()
+        for title, groups, reason in diagnostics_cards(snapshot):
+            card = ctk.CTkFrame(self.diagnostics_panel, corner_radius=12)
+            card.pack(fill='x', padx=6, pady=6)
+            ctk.CTkLabel(card, text=title, font=('Segoe UI', 18, 'bold'),
+                         wraplength=300, justify='left').pack(anchor='w', padx=14, pady=(12, 6))
+            if reason:
+                ctk.CTkLabel(card, text=reason, text_color='gray70',
+                             wraplength=300, justify='left').pack(anchor='w', padx=14, pady=(0, 10))
+                if not self.admin and title in ('Secure Boot', 'Trusted Platform Module (TPM)'):
+                    ctk.CTkLabel(card, text='Administrator access may be required.',
+                                 text_color='#e0b66a', wraplength=300, justify='left').pack(
+                                     anchor='w', padx=14, pady=(0, 10))
+                continue
+            for heading, rows in groups:
+                if heading:
+                    ctk.CTkLabel(card, text=heading, font=('Segoe UI', 13, 'bold'),
+                                 text_color='gray70').pack(anchor='w', padx=14, pady=(6, 2))
+                for label, value in rows:
+                    ctk.CTkLabel(card, text=f'{label}: {self.display_text(value)}',
+                                 anchor='w', justify='left', wraplength=300).pack(
+                                     anchor='w', padx=14, pady=2)
+            ctk.CTkFrame(card, height=8, fg_color='transparent').pack(fill='x')
+
+    def update_report_export_controls(self):
+        if self.current_page != 'Diagnostics':
+            return
+        busy = self.diagnostics_busy or self.report_export_busy
+        state = 'disabled' if busy else 'normal'
+        self.report_txt_button.configure(state=state)
+        self.report_json_button.configure(state=state)
+        self.diagnostics_refresh_button.configure(state=state)
+        if self.privacy_mode:
+            self.report_privacy_checkbox.select()
+        self.report_privacy_checkbox.configure(
+            state='disabled' if busy or self.privacy_mode else 'normal')
+        status, color = self.report_export_status
+        self.report_export_label.configure(text=status, text_color=color)
+
+    def start_report_export(self, format_name):
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy or self.report_export_busy:
+            return
+
+        privacy = effective_report_privacy(self.privacy_mode, self.report_privacy_checkbox.get())
+        label = 'Text report' if format_name == 'txt' else 'JSON report'
+        try:
+            selection = filedialog.asksaveasfilename(
+                parent=self, title='Save System Report',
+                initialfile=report_filename(format_name),
+                defaultextension='.' + format_name,
+                filetypes=[(label, '*.' + format_name)],
+                confirmoverwrite=False)
+            path = report_path(selection, format_name)
+            if path is None:
+                return
+            overwrite = path.exists()
+            if overwrite and not messagebox.askyesno(
+                    'Replace existing report?', 'A file already exists at the selected location. Replace it?',
+                    parent=self):
+                return
+        except (TclError, OSError, ValueError):
+            self.report_export_status = ('Unable to select a report file. Check the filename and location.',
+                                         '#f08080')
+            self.update_report_export_controls()
+            return
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy or self.report_export_busy:
+            return
+        privacy = privacy or self.privacy_mode
+        self.report_export_busy = True
+        self.report_export_status = ('Collecting system, drive and health information...', 'gray70')
+        self.update_report_export_controls()
+        checked_at = getattr(self, 'health_updates_at', None)
+        available = getattr(self, 'available_updates', None)
+        update_count = len(available) if checked_at and isinstance(available, list) else None
+        worker_options = ({'kwargs': {'update_count': update_count, 'update_checked_at': checked_at}}
+                          if update_count is not None else {})
+        try:
+            threading.Thread(target=export_report_worker,
+                             args=(self.events, path, VERSION, privacy, overwrite),
+                             daemon=True, **worker_options).start()
+        except RuntimeError:
+            self.finish_report_export('failed')
+
+    def finish_report_export(self, status):
+        self.report_export_busy = False
+        self.report_export_status = report_export_message(status)
+        self.update_report_export_controls()
+
+    def build_event_view(self):
+        filters = ctk.CTkFrame(self.content, fg_color='transparent')
+        filters.pack(pady=(0, 3))
+        self.event_filter_menus = []
+        for index, choices in enumerate((LOG_CHOICES, SEVERITY_CHOICES,
+                                         TIME_CHOICES, LIMIT_CHOICES)):
+            menu = ctk.CTkOptionMenu(filters, values=list(choices), width=140,
+                                     command=lambda _value: self.update_event_export_controls())
+            menu.set(self.event_choices[index])
+            menu.grid(row=index // 2, column=index % 2, padx=4, pady=3)
+            self.event_filter_menus.append(menu)
+        actions = ctk.CTkFrame(self.content, fg_color='transparent')
+        actions.pack(pady=3)
+        self.event_refresh_button = ctk.CTkButton(
+            actions, text='Load Events', width=100, command=self.refresh_event_view)
+        self.event_refresh_button.pack(side='left', padx=3)
+        self.event_txt_button = ctk.CTkButton(
+            actions, text='Export TXT', width=90, command=lambda: self.start_event_export('txt'))
+        self.event_txt_button.pack(side='left', padx=3)
+        self.event_json_button = ctk.CTkButton(
+            actions, text='Export JSON', width=100, command=lambda: self.start_event_export('json'))
+        self.event_json_button.pack(side='left', padx=3)
+        self.event_include_messages = ctk.CTkCheckBox(
+            self.content, text='Include event messages in export')
+        self.event_include_messages.pack(pady=(2, 0))
+        self.event_include_messages.deselect()
+        self.event_export_label = ctk.CTkLabel(self.content, text='', wraplength=400, height=20)
+        self.event_export_label.pack(padx=8)
+        privacy_text = ('Privacy Mode: event messages hidden.' if self.privacy_mode
+                        else 'Event messages may contain private information.')
+        ctk.CTkLabel(self.content, text=privacy_text, text_color='gray70',
+                     wraplength=320).pack(pady=(2, 0))
+        self.event_status_label = ctk.CTkLabel(
+            self.content, text='', wraplength=400, text_color='gray70')
+        self.event_status_label.pack(padx=8, pady=(0, 3))
+
+        # Reserve the details and paginator first so they remain visible
+        # while the event list grows or the window is resized.
+        self.event_detail_box = ctk.CTkTextbox(self.content, height=115, wrap='word')
+        self.event_detail_box.pack(side='bottom', fill='x', padx=12, pady=(0, 10))
+        self.event_detail_box.configure(state='disabled')
+        pager = ctk.CTkFrame(self.content, fg_color='transparent')
+        pager.pack(side='bottom', pady=4)
+        self.event_prev = ctk.CTkButton(pager, text='Previous', width=85,
+                                       command=lambda: self.change_event_page(-1))
+        self.event_prev.pack(side='left', padx=4)
+        self.event_page_label = ctk.CTkLabel(pager, text='Page 1 / 1', width=90)
+        self.event_page_label.pack(side='left')
+        self.event_next = ctk.CTkButton(pager, text='Next', width=85,
+                                       command=lambda: self.change_event_page(1))
+        self.event_next.pack(side='left', padx=4)
+        self.event_list = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        self.event_list.pack(fill='both', expand=True, padx=12, pady=(0, 4))
+        self.set_event_details('Select Details on an event to inspect it.')
+        if self.event_view_busy:
+            self.event_status_label.configure(text='Reading Windows events...')
+            self.update_event_controls()
+        elif self.event_view_snapshot is None:
+            self.refresh_event_view()
+        else:
+            self.render_event_view()
+
+    def set_event_details(self, text):
+        self.event_detail_box.configure(state='normal')
+        self.event_detail_box.delete('1.0', 'end')
+        self.event_detail_box.insert('1.0', text)
+        self.event_detail_box.configure(state='disabled')
+
+    def refresh_event_view(self):
+        if self.current_page != 'Event Viewer' or self.event_view_busy or self.event_export_busy:
+            return
+        self.event_choices = tuple(menu.get() for menu in self.event_filter_menus)
+        options = query_options(self.event_choices, self.privacy_mode)
+        self.event_view_busy = True
+        self.event_export_status = ('', 'gray70')
+        self.event_view_snapshot = None
+        self.event_view_page = 0
+        self.event_status_label.configure(text='Reading Windows events...', text_color='gray70')
+        for child in self.event_list.winfo_children():
+            child.destroy()
+        self.set_event_details('Reading Windows events...')
+        self.update_event_controls()
+        try:
+            threading.Thread(target=collect_events, args=(self.events, options),
+                             daemon=True).start()
+        except RuntimeError:
+            self.finish_event_view(options, failed_snapshot(options))
+
+    def finish_event_view(self, options, snapshot):
+        self.event_view_busy = False
+        # A query started with Privacy Mode off must not be cached or
+        # displayed after the user enables it in Settings.
+        if not matches_privacy(options, self.privacy_mode):
+            self.event_view_snapshot = None
+            if self.current_page == 'Event Viewer':
+                self.refresh_event_view()
+            return
+        self.event_view_snapshot = dict(snapshot, loaded_at_utc=datetime.now(timezone.utc).isoformat())
+        if self.current_page == 'Event Viewer':
+            self.render_event_view()
+
+    def update_event_controls(self):
+        if self.current_page != 'Event Viewer':
+            return
+        state = 'disabled' if self.event_view_busy or self.event_export_busy else 'normal'
+        for control in (*self.event_filter_menus, self.event_refresh_button):
+            control.configure(state=state)
+        entries = (self.event_view_snapshot or {}).get('events', [])
+        _, page, pages = event_page(entries, self.event_view_page)
+        self.event_page_label.configure(text=f'Page {page + 1} / {pages}')
+        self.event_prev.configure(state='normal' if not self.event_view_busy and page > 0 else 'disabled')
+        self.event_next.configure(state='normal' if not self.event_view_busy and page + 1 < pages else 'disabled')
+        self.update_event_export_controls()
+
+    def change_event_page(self, delta):
+        if self.current_page != 'Event Viewer' or self.event_view_busy or not self.event_view_snapshot:
+            return
+        self.event_view_page += delta
+        self.render_event_view()
+
+    def render_event_view(self):
+        if self.current_page != 'Event Viewer' or self.event_view_snapshot is None:
+            return
+        snapshot = self.event_view_snapshot
+        status, color = event_status(snapshot)
+        self.event_status_label.configure(text=status, text_color=color)
+        for child in self.event_list.winfo_children():
+            child.destroy()
+        entries, self.event_view_page, _ = event_page(snapshot.get('events', []), self.event_view_page)
+        self.set_event_details('Select Details on an event to inspect it.' if entries
+                               else 'No event details to display.')
+        for entry in entries:
+            row = ctk.CTkFrame(self.event_list, corner_radius=8)
+            row.pack(fill='x', padx=3, pady=3)
+            severity = entry.get('severity', 'Unknown')
+            ctk.CTkButton(row, text='Details', width=68,
+                          command=lambda e=entry: self.set_event_details(
+                              event_details(e, self.privacy_mode))).pack(side='right', padx=6, pady=5)
+            ctk.CTkLabel(row, text=f"{severity} • {entry['log']} • ID {entry['event_id']}",
+                         text_color=COLORS.get(severity, 'gray70'),
+                         font=('Segoe UI', 13, 'bold')).pack(anchor='w', padx=8, pady=(5, 0))
+            source = entry.get('source') or 'Unknown source'
+            if len(source) > 48:
+                source = source[:45] + '...'
+            ctk.CTkLabel(row, text=source, anchor='w', wraplength=250).pack(anchor='w', padx=8)
+            ctk.CTkLabel(row, text=event_timestamp(entry), text_color='gray70').pack(
+                anchor='w', padx=8, pady=(0, 4))
+        self.update_event_controls()
+
+    def event_export_ready(self):
+        if self.current_page != 'Event Viewer' or self.event_view_busy or self.event_export_busy:
+            return False
+        options = query_options(tuple(menu.get() for menu in self.event_filter_menus),
+                                self.privacy_mode)
+        return can_export_events(self.event_view_snapshot, options)
+
+    def update_event_export_controls(self):
+        if self.current_page != 'Event Viewer':
+            return
+        ready = self.event_export_ready()
+        state = 'normal' if ready else 'disabled'
+        self.event_txt_button.configure(state=state)
+        self.event_json_button.configure(state=state)
+        if self.privacy_mode:
+            self.event_include_messages.deselect()
+        self.event_include_messages.configure(
+            state='normal' if ready and not self.privacy_mode else 'disabled')
+        if self.event_view_snapshot is not None and not self.event_export_busy:
+            changed = tuple(menu.get() for menu in self.event_filter_menus) != self.event_choices
+        else:
+            changed = False
+        status, color = self.event_export_status
+        if changed:
+            status, color = 'Load Events to apply changed filters before export.', '#e0b66a'
+        self.event_export_label.configure(text=status, text_color=color)
+
+    def start_event_export(self, kind):
+        if not self.event_export_ready():
+            return
+        snapshot = self.event_view_snapshot
+        privacy = effective_event_privacy(self.privacy_mode,
+                                          self.event_include_messages.get(), snapshot)
+        if not privacy and not messagebox.askyesno(
+                'Include event messages?',
+                'This export can contain private information, including usernames, paths and '
+                'application data. Include full available messages in the local report?',
+                parent=self):
+            return
+        try:
+            selection = filedialog.asksaveasfilename(
+                parent=self, title='Save Event Report',
+                initialfile=event_export_filename(kind), defaultextension='.' + kind,
+                filetypes=[('Text report' if kind == 'txt' else 'JSON report', '*.' + kind)],
+                confirmoverwrite=False)
+            path = event_export_path(selection, kind)
+            if path is None:
+                return
+            overwrite = path.exists()
+            if overwrite and not messagebox.askyesno(
+                    'Replace existing report?', 'A file already exists at the selected location. Replace it?',
+                    parent=self):
+                return
+        except (TclError, OSError, ValueError):
+            self.event_export_status = ('Unable to select a report file. Check the filename and location.',
+                                        '#f08080')
+            self.update_event_export_controls()
+            return
+        # Recheck after modal dialogs, which can run the Tk event loop.
+        if not self.event_export_ready() or snapshot is not self.event_view_snapshot:
+            return
+        privacy = privacy or effective_event_privacy(self.privacy_mode,
+                                                      self.event_include_messages.get(), snapshot)
+        self.event_export_busy = True
+        self.event_export_status = ('Saving event report...', 'gray70')
+        self.update_event_controls()
+        try:
+            threading.Thread(target=export_event_worker,
+                             args=(self.events, path, snapshot, VERSION, privacy, overwrite),
+                             daemon=True).start()
+        except RuntimeError:
+            self.finish_event_export('failed')
+
+    def finish_event_export(self, status):
+        self.event_export_busy = False
+        self.event_export_status = event_export_message(status)
+        self.update_event_controls()
+        if self.current_page == 'Settings':
+            self.refresh_app_install_button()
+
+    def build_health(self):
+        ctk.CTkLabel(self.content, text='Read-only checks of selected system indicators',
+                     text_color='gray70', wraplength=330).pack(pady=(0, 5))
+        self.health_refresh_button = ctk.CTkButton(
+            self.content, text='Refresh System Health', command=self.refresh_health)
+        self.health_refresh_button.pack(pady=5)
+        self.health_status_label = ctk.CTkLabel(self.content, text='', wraplength=350)
+        self.health_status_label.pack(padx=8, pady=(2, 4))
+        summary = ctk.CTkFrame(self.content, fg_color='transparent')
+        summary.pack(pady=(0, 5))
+        self.health_summary_labels = {}
+        for status, (label, color) in HEALTH_STATUS.items():
+            widget = ctk.CTkLabel(summary, text=label + ': —', text_color=color,
+                                  font=('Segoe UI', 13, 'bold'))
+            widget.pack(side='left', padx=6)
+            self.health_summary_labels[status] = widget
+        self.health_panel = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        self.health_panel.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        if self.health_busy:
+            self.health_refresh_button.configure(state='disabled')
+            self.health_status_label.configure(text='Checking system health...', text_color='gray70')
+        elif self.health_snapshot is None:
+            self.refresh_health()
+        else:
+            self.render_health()
+
+    def refresh_health(self):
+        if self.current_page != 'System Health' or self.health_busy:
+            return
+        self.health_busy = True
+        self.health_snapshot = None
+        self.health_error = False
+        self.health_refresh_button.configure(state='disabled')
+        self.health_status_label.configure(text='Checking system health...', text_color='gray70')
+        for status, (label, _) in HEALTH_STATUS.items():
+            self.health_summary_labels[status].configure(text=label + ': —')
+        for child in self.health_panel.winfo_children():
+            child.destroy()
+        try:
+            threading.Thread(target=collect_health, args=(self.events,), daemon=True).start()
+        except RuntimeError:
+            self.finish_health(unavailable_health(), True)
+
+    def finish_health(self, snapshot, error):
+        self.health_busy = False
+        self.health_snapshot = snapshot
+        self.health_error = error
+        if self.current_page == 'System Health':
+            self.render_health()
+
+    def render_health(self):
+        if self.current_page != 'System Health' or self.health_busy or self.health_snapshot is None:
+            return
+        self.health_refresh_button.configure(state='normal')
+        scanned = utc_label(self.health_snapshot.get('generated_at_utc')) or 'Unknown'
+        if self.health_error:
+            self.health_status_label.configure(text='Unable to complete health scan. Try refreshing.',
+                                               text_color='#f08080')
+        else:
+            self.health_status_label.configure(text=f'Last scan: {scanned}', text_color='gray70')
+        rows, counts = health_display(self.health_snapshot, self.available_updates,
+                                      self.health_updates_at)
+        for status, (label, _) in HEALTH_STATUS.items():
+            self.health_summary_labels[status].configure(text=f'{label}: {counts[status]}')
+        for child in self.health_panel.winfo_children():
+            child.destroy()
+        for row in rows:
+            card = ctk.CTkFrame(self.health_panel, corner_radius=10)
+            card.pack(fill='x', padx=4, pady=4)
+            heading = ctk.CTkFrame(card, fg_color='transparent')
+            heading.pack(fill='x', padx=10, pady=(7, 0))
+            label, color = HEALTH_STATUS[row['status']]
+            ctk.CTkLabel(heading, text=label, text_color=color,
+                         font=('Segoe UI', 13, 'bold')).pack(side='right', padx=(6, 0))
+            ctk.CTkLabel(heading, text=row['title'], font=('Segoe UI', 15, 'bold'),
+                         wraplength=230, justify='left', anchor='w').pack(side='left', fill='x', expand=True)
+            ctk.CTkLabel(card, text=row['detail'], text_color='gray80', wraplength=330,
+                         justify='left', anchor='w').pack(fill='x', padx=10, pady=(2, 7))
+            if row['id'] == 'updates':
+                ctk.CTkButton(card, text='Open Software Updates', width=165,
+                              command=self.open_health_updates).pack(anchor='w', padx=10, pady=(0, 7))
+
+    def open_health_updates(self):
+        self.current_tab = 'Software Updates'
+        self.show_page('Maintenance')
+
+    def invalidate_health_updates(self):
+        # A new check or any upgrade makes previously cached counts stale.
+        self.health_updates_at = None
+        if self.current_page == 'System Health':
+            self.render_health()
+
     def build_storage(self):
         ctk.CTkLabel(self.content, text='Physical Drive Health (read-only)',
                      text_color='gray70').pack(pady=(0, 8))
@@ -236,9 +771,6 @@ class RaksToolKit(ctk.CTk):
         self.storage_refresh_button = ctk.CTkButton(
             controls, text='Refresh Disk Health', command=self.refresh_storage)
         self.storage_refresh_button.pack(side='left', padx=5)
-        if not self.admin:
-            ctk.CTkButton(controls, text='Restart as Administrator',
-                          command=self.request_elevation).pack(side='left', padx=5)
         self.storage_status = ctk.CTkLabel(self.content, text='Reading physical drives...',
                                            text_color='gray70')
         self.storage_status.pack(pady=8)
@@ -467,7 +999,12 @@ class RaksToolKit(ctk.CTk):
             return 'Download and prepare an update first.'
         if self.running_task or any((self.dashboard_busy, self.storage_busy,
                                      self.gaming_busy, self.power_plan_refresh_busy,
-                                     self.network_refreshing)):
+                                     self.network_refreshing,
+                                     getattr(self, 'diagnostics_busy', False),
+                                     getattr(self, 'report_export_busy', False),
+                                     getattr(self, 'event_view_busy', False),
+                                     getattr(self, 'event_export_busy', False),
+                                     getattr(self, 'health_busy', False))):
             return 'Wait for active background tasks to finish.'
         if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
             return 'Installation requires the packaged Windows application.'
@@ -602,6 +1139,15 @@ class RaksToolKit(ctk.CTk):
         return True
 
     def close_app(self):
+        if self.running_task:
+            messagebox.showwarning('Task running', 'Wait for the current task to finish before closing.')
+            return
+        if getattr(self, 'health_busy', False):
+            messagebox.showinfo('Health scan in progress', 'Please wait for the health scan to finish.')
+            return
+        if getattr(self, 'report_export_busy', False) or getattr(self, 'event_export_busy', False):
+            messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
+            return
         if self.app_download_busy:
             messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish before closing.')
             return
@@ -650,12 +1196,20 @@ class RaksToolKit(ctk.CTk):
 
     def change_privacy_mode(self):
         enabled=bool(self.privacy_switch.get())
+        if getattr(self, 'event_export_busy', False) or getattr(self, 'report_export_busy', False):
+            if self.privacy_mode: self.privacy_switch.select()
+            else: self.privacy_switch.deselect()
+            messagebox.showinfo('Report export in progress', 'Wait for the export to finish before changing Privacy Mode.')
+            return
         try: save_privacy(enabled)
         except OSError as exc:
             messagebox.showerror('Could not save setting',str(exc))
             if self.privacy_mode: self.privacy_switch.select()
             else: self.privacy_switch.deselect()
             return
+        if enabled != self.privacy_mode:
+            self.event_view_snapshot = None
+            self.event_view_page = 0
         self.privacy_mode=enabled
         self.show_page('Settings')
 
@@ -712,7 +1266,7 @@ class RaksToolKit(ctk.CTk):
         ctk.CTkButton(actions, text='Test TCP Latency',
                       command=self.start_latency_test).pack(side='left', padx=5)
         ctk.CTkButton(actions, text='Refresh Now',
-                      command=self.start_gaming_refresh).pack(side='left', padx=5)
+                      command=lambda: self.start_gaming_refresh(force_identity=True)).pack(side='left', padx=5)
         ctk.CTkLabel(scroll, text='Windows Power Plan',
                      font=('Segoe UI', 16, 'bold')).pack(pady=(14, 6))
         self.power_plan_menu = ctk.CTkOptionMenu(scroll, values=['Loading...'], width=300)
@@ -757,17 +1311,19 @@ class RaksToolKit(ctk.CTk):
         self.gpu_core_clock_label.configure(text=f"Core clock: {gpu['core_clock']}")
         self.gpu_memory_clock_label.configure(text=f"Memory clock: {gpu['memory_clock']}")
 
-    def start_gaming_refresh(self):
+    def start_gaming_refresh(self, *, force_identity=False):
         if self.gaming_busy:
             return
         self.gaming_busy = True
         if self.current_page == 'Gaming':
             self.gaming_status.configure(text='Refreshing GPU and running games...')
-        threading.Thread(target=self.gaming_worker, daemon=True).start()
+        threading.Thread(target=self.gaming_worker,
+                         kwargs={'force_identity': force_identity}, daemon=True).start()
 
-    def gaming_worker(self):
+    def gaming_worker(self, *, force_identity=False):
         try:
-            self.events.put(('gaming_data', gpu_info(), game_processes()))
+            self.events.put(('gaming_data', self.gpu_sampler.snapshot(
+                force_identity=force_identity), game_processes()))
         except Exception as exc:
             self.events.put(('gaming_error', str(exc)))
 
@@ -947,13 +1503,6 @@ class RaksToolKit(ctk.CTk):
         self.after(1000, self.refresh_stats)
 
     def build_maintenance(self):
-        if self.admin:
-            ctk.CTkLabel(self.content, text='Running as Administrator', text_color='#70c080').pack(pady=(0, 10))
-        else:
-            primary, hover = ACCENTS.get(self.accent_color, ACCENTS[DEFAULT_ACCENT])
-            ctk.CTkButton(self.content, text='Restart as Administrator',
-                          fg_color=primary, hover_color=hover,
-                          command=self.request_elevation).pack(pady=(0, 10))
         tabs = ctk.CTkFrame(self.content, fg_color='#454545', corner_radius=7)
         tabs.pack(padx=15, pady=(0, 10))
         self.maintenance_tab_buttons = {}
@@ -1146,6 +1695,12 @@ class RaksToolKit(ctk.CTk):
         self.activity_output.configure(state='disabled')
 
     def request_elevation(self):
+        if getattr(self, 'health_busy', False):
+            messagebox.showinfo('Health scan in progress', 'Please wait for the health scan to finish.')
+            return
+        if getattr(self, 'report_export_busy', False) or getattr(self, 'event_export_busy', False):
+            messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
+            return
         if self.app_download_busy:
             messagebox.showinfo('Update preparation in progress', 'Please wait for update preparation to finish.')
             return
@@ -1168,7 +1723,7 @@ class RaksToolKit(ctk.CTk):
         if self.running_task:
             return
         if not self.admin:
-            messagebox.showwarning('Administrator required', 'Restart as Administrator to run this task.')
+            messagebox.showwarning('Administrator required', 'Use Restart as Admin in the sidebar to run this task.')
             return
         description = {
             'Flush DNS Cache': 'Clear the Windows DNS resolver cache?',
@@ -1208,6 +1763,7 @@ class RaksToolKit(ctk.CTk):
         self.set_maintenance_status('Checking for application updates...', '#e0b66a')
         self.update_task_buttons()
         self.available_updates = None
+        self.invalidate_health_updates()
         self.selected_update_ids.clear()
         self.render_available_updates()
         self.append_log('\n--- Checking available updates (winget upgrade) ---')
@@ -1244,6 +1800,11 @@ class RaksToolKit(ctk.CTk):
             return
         task = 'Update All'
         self.running_task = task
+        # A partial or failed installation can also change installed versions.
+        self.available_updates = None
+        self.selected_update_ids.clear()
+        self.invalidate_health_updates()
+        self.render_available_updates()
         self.set_maintenance_status('Installing available application updates...', '#e0b66a')
         self.update_task_buttons()
         self.append_log('\n--- Starting application upgrades (winget upgrade --all) ---')
@@ -1273,6 +1834,11 @@ class RaksToolKit(ctk.CTk):
             return
         task = 'Update Selected'
         self.running_task = task
+        # A partial or failed installation can also change installed versions.
+        self.available_updates = None
+        self.selected_update_ids.clear()
+        self.invalidate_health_updates()
+        self.render_available_updates()
         self.set_maintenance_status(f'Updating {len(selected)} selected application(s)...', '#e0b66a')
         self.update_task_buttons()
         self.append_log(f'\n--- Starting {len(selected)} selected application upgrades ---')
@@ -1323,153 +1889,200 @@ class RaksToolKit(ctk.CTk):
             self.events.put(('error', f'Cleanup: {mode}', str(exc)))
 
     def process_events(self):
+        """Drain a bounded FIFO batch, then yield to Tk before continuing."""
+        delay = EVENT_IDLE_DELAY_MS
+        started = time.monotonic()
         try:
-            while True:
-                event = self.events.get_nowait()
-                if event[0] == 'app_update_result':
-                    self.finish_app_update_check(event[1], event[2])
-                elif event[0] == 'app_download_progress':
-                    self.app_download_progress = (event[1], event[2])
-                    self.render_app_update_status()
-                elif event[0] == 'app_download_staging':
-                    self.app_update_status = ('Preparing verified update...', '#e0b66a')
-                    self.render_app_update_status()
-                elif event[0] == 'app_download_result':
-                    self.finish_app_download(event[1], event[2], event[3])
-                elif event[0] == 'dashboard_result':
-                    _, system, volumes, error = event
-                    self.dashboard_busy = False
-                    self.render_dashboard(system, volumes, error)
-                elif event[0] == 'storage_result':
-                    self.storage_busy = False
-                    self.render_storage(event[1])
-                elif event[0] == 'network_overview_result':
-                    _, data, error = event
-                    self.network_refreshing = False
-                    if data is not None:
-                        self.network_snapshot = data
-                    if self.current_page == 'Network':
-                        self.network_refresh_button.configure(state='normal')
-                        if error:
-                            self.network_status_label.configure(text=f'Unable to read network information: {error}')
+            for index in range(EVENT_BATCH_LIMIT):
+                if index and time.monotonic() - started >= EVENT_BATCH_SECONDS:
+                    delay = EVENT_BACKLOG_DELAY_MS
+                    break
+                try:
+                    event = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if event[0] == 'app_update_result':
+                        self.finish_app_update_check(event[1], event[2])
+                    elif event[0] == 'app_download_progress':
+                        self.app_download_progress = (event[1], event[2])
+                        self.render_app_update_status()
+                    elif event[0] == 'app_download_staging':
+                        self.app_update_status = ('Preparing verified update...', '#e0b66a')
+                        self.render_app_update_status()
+                    elif event[0] == 'app_download_result':
+                        self.finish_app_download(event[1], event[2], event[3])
+                    elif event[0] == 'dashboard_result':
+                        _, system, volumes, error = event
+                        self.dashboard_busy = False
+                        self.render_dashboard(system, volumes, error)
+                    elif event[0] == 'health_result':
+                        self.finish_health(event[1], event[2])
+                    elif event[0] == 'storage_result':
+                        self.storage_busy = False
+                        self.render_storage(event[1])
+                    elif event[0] == 'diagnostics_result':
+                        self.finish_diagnostics(event[1])
+                    elif event[0] == 'event_view_result':
+                        self.finish_event_view(event[1], event[2])
+                    elif event[0] == 'event_export_result':
+                        self.finish_event_export(event[1])
+                    elif event[0] == 'report_export_result':
+                        self.finish_report_export(event[1])
+                    elif event[0] == 'network_overview_result':
+                        _, data, error = event
+                        self.network_refreshing = False
+                        if data is not None:
+                            self.network_snapshot = data
+                        if self.current_page == 'Network':
+                            self.network_refresh_button.configure(state='normal')
+                            if error:
+                                self.network_status_label.configure(text=f'Unable to read network information: {error}')
+                            else:
+                                self.render_network_overview(data)
+                    elif event[0] == 'line':
+                        self.append_log(event[1])
+                    elif event[0] == 'winget_source_consent':
+                        self.running_task = None
+                        self.set_maintenance_status('WinGet source agreements required.', '#e0b66a')
+                        self.update_task_buttons()
+                        if messagebox.askyesno(
+                                'WinGet source agreements',
+                                'WinGet requires acceptance of its source agreements.\n\n'
+                                'Review the agreements in the maintenance output. The Microsoft Store '
+                                'terms are available at https://aka.ms/microsoft-store-terms-of-transaction. '
+                                'The Store source sends your two-letter geographic region to its service.\n\n'
+                                'Accept the WinGet source agreements and retry checking for updates?'):
+                            self.start_update_check(accept_source_agreements=True)
                         else:
-                            self.render_network_overview(data)
-                elif event[0] == 'line':
-                    self.append_log(event[1])
-                elif event[0] == 'winget_source_consent':
-                    self.running_task = None
-                    self.set_maintenance_status('WinGet source agreements required.', '#e0b66a')
-                    self.update_task_buttons()
-                    if messagebox.askyesno(
-                            'WinGet source agreements',
-                            'WinGet requires acceptance of its source agreements.\n\n'
-                            'Review the agreements in the maintenance output. The Microsoft Store '
-                            'terms are available at https://aka.ms/microsoft-store-terms-of-transaction. '
-                            'The Store source sends your two-letter geographic region to its service.\n\n'
-                            'Accept the WinGet source agreements and retry checking for updates?'):
-                        self.start_update_check(accept_source_agreements=True)
-                    else:
-                        self.append_log('Source agreements not accepted. Update check cancelled.')
-                        self.set_maintenance_status('Update check cancelled.', 'gray70')
-                elif event[0] == 'updates_result':
-                    _, code, parsed = event
-                    self.available_updates = parsed if code == 0 else None
-                    if self.available_updates is not None:
-                        valid_ids = {item[1] for item in self.available_updates}
-                        self.selected_update_ids.intersection_update(valid_ids)
-                    if code == 0 and parsed is None:
-                        self.append_log('Update table could not be parsed (possibly localized output). See raw winget output above.')
-                    self.render_available_updates()
-                    if self.current_page == 'Maintenance' and self.current_tab == 'Software Updates' and parsed is None:
-                        self.updates_count_label.configure(text='Table unavailable. See command output below.')
-                elif event[0] == 'done':
-                    _, task, code = event
-                    self.append_log(f'--- {task}: {"completed" if code == 0 else "failed"} (exit code {code}) ---')
-                    self.set_maintenance_status(
-                        f'{task}: completed successfully.' if code == 0 else f'{task}: failed (exit code {code}).',
-                        '#70c080' if code == 0 else '#f08080')
-                    self.running_task = None
-                    if source_agreements_required(code) and task in ('Check for Updates', 'Update All'):
-                        self.append_log('WinGet source agreements required. Run Check for Updates to review and accept them.')
-                    self.update_task_buttons()
-                elif event[0] == 'selected_upgrades_done':
-                    _, total, failures = event
-                    self.append_log(f'--- Update Selected: {total - failures}/{total} succeeded, {failures} failed ---')
-                    self.set_maintenance_status(
-                        f'Update Selected: {total - failures}/{total} succeeded. Run Check for Updates to refresh the list.',
-                        '#70c080' if failures == 0 else '#f08080')
-                    self.running_task = None
-                    self.selected_update_ids.clear()
-                    self.available_updates = None  # Never show stale results after installation.
-                    self.render_available_updates()
-                    self.update_task_buttons()
-                elif event[0] == 'cleanup_done':
-                    _, mode, selected, result = event
-                    self.cleanup_scan = (selected, result) if mode == 'scan' else None
-                    for name, values in result.items():
-                        count, size = values[:2]
-                        skipped = f', skipped: {values[2]}' if len(values) > 2 else ''
-                        self.append_log(f'{name}: {count} files, {size / 1048576:.2f} MiB{skipped}')
-                    self.append_log('Dry run only; no files deleted.' if mode == 'dry' else
-                                    'Scan finished.' if mode == 'scan' else 'Cleanup finished.')
-                    self.set_maintenance_status(
-                        'Cleanup scan completed.' if mode == 'scan' else
-                        'Dry run completed; no files deleted.' if mode == 'dry' else
-                        'Cleanup completed.', '#70c080')
-                    self.running_task = None
-                    self.update_task_buttons()
-                elif event[0] == 'gaming_data':
-                    self.gaming_busy = False
-                    _, gpu, games = event
-                    if self.current_page == 'Gaming':
-                        self.gaming_status.configure(text='Gaming diagnostics updated.')
-                        self.update_gpu_cards(gpu)
-                        text = '; '.join(f'{name} (PID {pid}, {mib} MiB RAM)' for name, pid, mib in games)
-                        self.games_label.configure(text=self.display_text('Known running games: ' + (text or 'None detected')))
-                elif event[0] == 'gaming_error':
-                    if event[1].startswith('Power plans:'):
+                            self.append_log('Source agreements not accepted. Update check cancelled.')
+                            self.set_maintenance_status('Update check cancelled.', 'gray70')
+                    elif event[0] == 'updates_result':
+                        _, code, parsed = event
+                        self.available_updates = parsed if code == 0 else None
+                        self.health_updates_at = (datetime.now(timezone.utc).isoformat()
+                                                  if isinstance(self.available_updates, list) else None)
+                        if self.current_page == 'System Health':
+                            self.render_health()
+                        if self.available_updates is not None:
+                            valid_ids = {item[1] for item in self.available_updates}
+                            self.selected_update_ids.intersection_update(valid_ids)
+                        if code == 0 and parsed is None:
+                            self.append_log('Update table could not be parsed (possibly localized output). See raw winget output above.')
+                        self.render_available_updates()
+                        if self.current_page == 'Maintenance' and self.current_tab == 'Software Updates' and parsed is None:
+                            self.updates_count_label.configure(text='Table unavailable. See command output below.')
+                    elif event[0] == 'done':
+                        _, task, code = event
+                        self.running_task = None
+                        self.set_maintenance_status(
+                            f'{task}: completed successfully.' if code == 0 else f'{task}: failed (exit code {code}).',
+                            '#70c080' if code == 0 else '#f08080')
+                        self.append_log(f'--- {task}: {"completed" if code == 0 else "failed"} (exit code {code}) ---')
+                        if source_agreements_required(code) and task in ('Check for Updates', 'Update All'):
+                            self.append_log('WinGet source agreements required. Run Check for Updates to review and accept them.')
+                        self.update_task_buttons()
+                    elif event[0] == 'selected_upgrades_done':
+                        _, total, failures = event
+                        self.running_task = None
+                        self.selected_update_ids.clear()
+                        self.available_updates = None  # Never show stale results after installation.
+                        self.set_maintenance_status(
+                            f'Update Selected: {total - failures}/{total} succeeded. Run Check for Updates to refresh the list.',
+                            '#70c080' if failures == 0 else '#f08080')
+                        self.append_log(f'--- Update Selected: {total - failures}/{total} succeeded, {failures} failed ---')
+                        self.render_available_updates()
+                        self.update_task_buttons()
+                    elif event[0] == 'cleanup_done':
+                        _, mode, selected, result = event
+                        self.running_task = None
+                        self.cleanup_scan = (selected, result) if mode == 'scan' else None
+                        self.set_maintenance_status(
+                            'Cleanup scan completed.' if mode == 'scan' else
+                            'Dry run completed; no files deleted.' if mode == 'dry' else
+                            'Cleanup completed.', '#70c080')
+                        for name, values in result.items():
+                            count, size = values[:2]
+                            skipped = f', skipped: {values[2]}' if len(values) > 2 else ''
+                            self.append_log(f'{name}: {count} files, {size / 1048576:.2f} MiB{skipped}')
+                        self.append_log('Dry run only; no files deleted.' if mode == 'dry' else
+                                        'Scan finished.' if mode == 'scan' else 'Cleanup finished.')
+                        self.update_task_buttons()
+                    elif event[0] == 'gaming_data':
+                        self.gaming_busy = False
+                        _, gpu, games = event
+                        if self.current_page == 'Gaming':
+                            self.gaming_status.configure(text='Gaming diagnostics updated.')
+                            self.update_gpu_cards(gpu)
+                            text = '; '.join(f'{name} (PID {pid}, {mib} MiB RAM)' for name, pid, mib in games)
+                            self.games_label.configure(text=self.display_text('Known running games: ' + (text or 'None detected')))
+                    elif event[0] == 'gaming_error':
+                        if event[1].startswith('Power plans:'):
+                            self.power_plan_refresh_busy = False
+                            self.set_power_plan_status(f'{event[1]}', '#f08080')
+                            self.update_power_plan_buttons()
+                        else:
+                            self.gaming_busy = False
+                        if self.current_page == 'Gaming':
+                            self.gaming_status.configure(text=self.display_text(f'Diagnostics: {event[1]}'))
+                    elif event[0] == 'latency':
+                        if self.current_page == 'Gaming':
+                            self.latency_label.configure(text=self.display_text(f'TCP latency: {event[1]}'))
+                    elif event[0] == 'power_plans':
                         self.power_plan_refresh_busy = False
-                        self.set_power_plan_status(f'{event[1]}', '#f08080')
+                        plans = event[1]
+                        self.gaming_plans = {f'{name} [{guid[:8]}]': guid for guid, name, active in plans}
+                        if self.current_page == 'Gaming':
+                            labels = list(self.gaming_plans) or ['No power plans found']
+                            self.power_plan_menu.configure(values=labels)
+                            active = next((f'{name} [{guid[:8]}]' for guid, name, is_active in plans if is_active), labels[0])
+                            self.power_plan_menu.set(active)
+                        self.set_power_plan_status(
+                            'Power plans refreshed.' if plans else 'No power plans found.',
+                            '#70c080' if plans else '#f08080')
+                        self.update_power_plan_buttons()
+                    elif event[0] == 'power_applied':
+                        self.running_task = None
+                        self.set_power_plan_status('Power plan activated successfully.', '#70c080')
+                        self.append_log('--- Power plan activated successfully ---')
+                        self.update_task_buttons()
+                        self.start_power_plan_refresh()
+                    elif event[0] == 'error':
+                        _, task, error = event
+                        self.running_task = None
+                        self.set_maintenance_status(f'{task}: failed. Check the log for details.', '#f08080')
+                        if task == 'Change power plan':
+                            self.set_power_plan_status(f'Power plan change failed: {error}', '#f08080')
+                        self.append_log(f'ERROR ({task}): {error}')
+                        self.update_task_buttons()
                         self.update_power_plan_buttons()
                     else:
-                        self.gaming_busy = False
-                    if self.current_page == 'Gaming':
-                        self.gaming_status.configure(text=self.display_text(f'Diagnostics: {event[1]}'))
-                elif event[0] == 'latency':
-                    if self.current_page == 'Gaming':
-                        self.latency_label.configure(text=self.display_text(f'TCP latency: {event[1]}'))
-                elif event[0] == 'power_plans':
-                    self.power_plan_refresh_busy = False
-                    plans = event[1]
-                    self.gaming_plans = {f'{name} [{guid[:8]}]': guid for guid, name, active in plans}
-                    if self.current_page == 'Gaming':
-                        labels = list(self.gaming_plans) or ['No power plans found']
-                        self.power_plan_menu.configure(values=labels)
-                        active = next((f'{name} [{guid[:8]}]' for guid, name, is_active in plans if is_active), labels[0])
-                        self.power_plan_menu.set(active)
-                    self.set_power_plan_status(
-                        'Power plans refreshed.' if plans else 'No power plans found.',
-                        '#70c080' if plans else '#f08080')
-                    self.update_power_plan_buttons()
-                elif event[0] == 'power_applied':
-                    self.append_log('--- Power plan activated successfully ---')
-                    self.set_power_plan_status('Power plan activated successfully.', '#70c080')
-                    self.running_task = None
-                    self.update_task_buttons()
-                    self.start_power_plan_refresh()
-                elif event[0] == 'error':
-                    _, task, error = event
-                    self.append_log(f'ERROR ({task}): {error}')
-                    self.set_maintenance_status(f'{task}: failed. Check the log for details.', '#f08080')
-                    if task == 'Change power plan':
-                        self.set_power_plan_status(f'Power plan change failed: {error}', '#f08080')
-                    self.running_task = None
-                    self.update_task_buttons()
-                    self.update_power_plan_buttons()
-        except queue.Empty:
-            pass
-        self.refresh_app_install_button()
-        self.after(100, self.process_events)
+                        raise ValueError('Unknown UI event')
+                except Exception as exc:
+                    _record_ui_failure('event dispatch', exc)
+                    # Only recover controls for confirmed terminal maintenance events.
+                    # Never unlock a running worker in response to a progress/UI error.
+                    if (isinstance(event, tuple) and event and event[0] in
+                            ('done', 'error', 'selected_upgrades_done', 'cleanup_done',
+                             'power_applied', 'winget_source_consent')
+                            and self.running_task is None):
+                        for refresh in (self.update_task_buttons, self.update_power_plan_buttons):
+                            try:
+                                refresh()
+                            except Exception as refresh_exc:
+                                _record_ui_failure('task control recovery', refresh_exc)
+            else:
+                delay = EVENT_BACKLOG_DELAY_MS
+            try:
+                self.refresh_app_install_button()
+            except Exception as exc:
+                _record_ui_failure('install button refresh', exc)
+        finally:
+            # Always rearm, including when a UI handler or button refresh fails.
+            try:
+                self.after(delay, self.process_events)
+            except TclError:
+                pass  # The root window may already have been destroyed.
 
 
 if __name__ == '__main__':
