@@ -2,16 +2,14 @@
 
 **A Windows maintenance, system monitoring, and gaming utility built with Python.**
 
-RaksToolKit is an open-source Windows desktop application that brings practical system tools into one graphical interface. It provides monitoring, maintenance, gaming utilities, software update checks, integrated application updates in v1.2.0, and privacy-conscious display options. Download the portable Windows build to use it without installing Python.
+RaksToolKit is an open-source Windows desktop application that brings practical system tools into one graphical interface. It provides live monitoring, maintenance, hardware diagnostics, a system health overview, Windows event log viewing, local report exports, gaming utilities, software update checks, an integrated self-updater, and privacy-conscious display options. Download the portable Windows build to use it without installing Python.
 
 
 ## Download for Windows
 
-**Latest stable release: v1.2.0**
+**[Download the latest stable RaksToolKit release for Windows x64](https://github.com/Rakinos89/RaksToolKit/releases/latest)**
 
-**[Download RaksToolKit v1.2.0 for Windows x64](https://github.com/Rakinos89/RaksToolKit/releases/tag/v1.2.0)**
-
-Under **Assets**, download `RaksToolKit-v1.2.0-Windows-x64.zip`, extract the entire archive, and run `RaksToolKit.exe` from the extracted `RaksToolKit` folder. Keep the `_internal` folder beside the executable.
+Under **Assets**, download the versioned `RaksToolKit-vX.Y.Z-Windows-x64.zip` and its matching `.sha256.txt` checksum file. Verify the archive, extract it, and run `RaksToolKit.exe` from the extracted `RaksToolKit` folder. Keep the `_internal` folder beside the executable.
 
 **No separate Python installation or IDE required.**
 
@@ -20,7 +18,7 @@ See [Download and Run](#download-and-run-windows) for installation and security 
 
 ## Features
 
-The overview below describes the features available in RaksToolKit v1.2.0.
+The overview below describes the v1.3.0 feature set. See GitHub Releases for the current published version.
 
 ### System Dashboard
 - Live CPU, RAM, and C: drive usage monitoring
@@ -30,7 +28,42 @@ The overview below describes the features available in RaksToolKit v1.2.0.
 - Improved CPU sampling and optimized monitoring refresh intervals
 - Privacy-aware display of the computer name
 
-### Storage & Disk Health (v1.2.0)
+### System Health (v1.3.0)
+- Read-only overview of selected Windows health indicators, with OK, attention, informational, and unknown states
+- Reported physical drive health and Windows system drive free space
+- Critical System and Application events in the last 24 hours
+- Cached WinGet update count from the last successful check, when available
+- Windows uptime, firmware boot mode, Secure Boot, and TPM status
+- Clear handling of missing permissions, incomplete results, and unavailable readings
+
+This overview does not run repairs, perform a comprehensive security scan, or certify that a PC is healthy. It only summarizes the selected indicators. A WinGet check can be initiated separately from Maintenance; the health scan does not install updates.
+
+### System Diagnostics (v1.3.0)
+- Read-only Windows edition, build, architecture, and last boot information
+- System manufacturer and model, motherboard, BIOS, and UEFI/legacy boot mode
+- CPU details, installed RAM modules and speeds, GPU models, and driver versions
+- Secure Boot and TPM status where available
+- Partial results remain usable when a section cannot be collected
+- Refresh manually without changing Windows settings
+
+### Local System Reports (v1.3.0)
+- Export system diagnostics, physical drive details, and the System Health overview as TXT or JSON from Diagnostics
+- Save reports locally to a user-selected destination
+- Privacy filtering enabled by default; global Privacy Mode cannot be disabled by an export option
+- Explicit report field allowlist excludes dedicated serial number, account name, network address, raw command output, and disk identifier fields
+- Useful for troubleshooting and support; hardware details remain visible, so review reports before sharing
+
+### Windows Event Viewer (v1.3.0)
+- Read-only access to the Windows System and Application event logs
+- Filter by log, severity, and time range (one hour to 30 days), with result limits of 50, 100, 250, or 500 events
+- Paginated results with UTC timestamps, event IDs, sources, severity, and available messages
+- Clear notices for truncated results, unavailable logs, and partial queries
+- Export the currently loaded matching results as TXT or JSON
+- Privacy Mode hides event message content. Including messages in an export requires explicit opt-in and a compatible non-private query
+
+Event messages and sources can contain identifying or sensitive details. Review any export before sharing it. RaksToolKit does not clear or modify the Windows event logs.
+
+### Storage & Disk Health (introduced in v1.2.0)
 - Read-only physical drive detection, model, capacity, media type, and connection type
 - Reported health and operational status
 - Temperature, reported maximum temperature, wear, power-on hours, and read/write error counters where available
@@ -41,7 +74,7 @@ The overview below describes the features available in RaksToolKit v1.2.0.
 ### Windows Maintenance
 - DISM RestoreHealth and System File Checker (SFC)
 - DNS cache flushing
-- Administrator privilege detection and elevation
+- Administrator privilege detection and a single sidebar Restart as Admin action, visible only when running as a standard user
 - Background execution with task output and error handling
 
 ### Smart Cleanup
@@ -54,10 +87,11 @@ The overview below describes the features available in RaksToolKit v1.2.0.
 - Review detected applications and their installed and available versions
 - Update all detected packages or select individual packages to update
 - Review command output and completion status
+- Invalidate old package lists and cached health counts when upgrades start; run Check for Updates again to refresh the results
 - Some packages may require administrator privileges or user interaction
 - Handle winget source agreements with user consent
 
-### RaksToolKit Self-Updater (v1.2.0)
+### RaksToolKit Self-Updater (introduced in v1.2.0)
 - Check the official GitHub repository for newer stable releases from Settings
 - Download updates with progress feedback and SHA-256 checksum verification
 - Validate and stage update archives before installation
@@ -66,12 +100,12 @@ The overview below describes the features available in RaksToolKit v1.2.0.
 - Preserve user preferences during updates
 - Prevent downgrades when the installed version is newer than the latest stable release
 
-The updater is included in the v1.2.0 portable build. Users of earlier versions without the self-updater must first download and extract a supported release manually. Keep the entire application folder intact and ensure it is writable before installing an update.
+The updater is included in supported portable builds starting with v1.2.0. Users of earlier versions without the self-updater must first download and extract a supported release manually. Keep the entire application folder intact and ensure it is writable before installing an update.
 
 ### Gaming & Performance
 - NVIDIA GPU monitoring via `nvidia-smi`, including utilization, temperature, VRAM, clocks, and power where available
 - AMD GPU monitoring through optional ADLX bindings, with available metrics depending on GPU and driver
-- Automatic GPU metric refresh on the Gaming page
+- Automatic GPU metric refresh on the Gaming page, with GPU identity cached separately from live metrics
 - Scrollable dashboard with GPU metric cards and usage bars
 - Detection of selected running game processes
 - Windows power plan management and TCP connection latency testing
@@ -87,7 +121,8 @@ The updater is included in the v1.2.0 portable build. Users of earlier versions 
 ### Privacy Mode
 - Settings toggle to mask supported computer name, username, and IPv4 text displayed in the app
 - Preference persists between restarts
-- Display masking is not complete anonymization; logs and external applications are not automatically redacted
+- Global Privacy Mode also applies to system and event report exports; event message content is hidden when Privacy Mode is on
+- Display masking and report filtering are not complete anonymization; logs and external applications are not automatically redacted
 
 ### Activity Logging
 - Persistent local maintenance activity history
@@ -99,11 +134,18 @@ The updater is included in the v1.2.0 portable build. Users of earlier versions 
 - Clearer software update selection and completion feedback
 - Ten selectable accent colors with persistent preferences
 - Accent-aware live graphs and interface controls
-- Compact window layout; smaller-display compatibility is still being reviewed
+- Compact window layout and centralized administrator elevation control; smaller-display compatibility is still being reviewed
+
+### Reliability & Performance (v1.3.0)
+- Bounded UI event processing to yield between batches of worker results and maintenance output
+- Recovery and local error reporting when individual UI event handlers fail
+- Guards against normal application shutdown while maintenance tasks, report exports, health scans, or update preparation are active
+- GPU adapter identity cached for 60 seconds with a shorter retry after unavailable or unrecognized detection; live vendor metrics remain fresh on each sample
+- Refresh Now can force adapter identification when no Gaming worker is active
 
 ## Requirements
 - Windows 10 or Windows 11 (64-bit)
-- For source-code use only: Python 3.10 or newer and dependencies in `requirements.txt`
+- For source-code use only: Python 3.14 is the tested development and CI version; install dependencies in `requirements.txt`
 - NVIDIA GPU metrics require a compatible NVIDIA driver and `nvidia-smi`
 - AMD GPU metrics require compatible AMD hardware, drivers, and ADLX support; unsupported metrics may show as unavailable
 - Software Updates requires Windows Package Manager (`winget`) for update checks and installations
@@ -112,7 +154,7 @@ Some maintenance and update operations require administrator privileges. Extende
 
 ## Screenshots
 
-Screenshots of RaksToolKit v1.2.0.
+The screenshots below are from v1.2.0 and illustrate the existing interface. The v1.3.0 navigation includes System Health, Diagnostics, Event Viewer, and the centralized administrator action.
 
 ### Dashboard
 ![RaksToolKit Dashboard](assets/screenshots/rakstoolkit_dashboard.png)
@@ -153,9 +195,21 @@ Screenshots of RaksToolKit v1.2.0.
 ## Download and Run (Windows)
 
 1. Open the [latest published GitHub release](https://github.com/Rakinos89/RaksToolKit/releases/latest).
-2. Download the `RaksToolKit-<version>-Windows-x64.zip` file from **Assets**, not the automatically generated source-code archive.
-3. Extract the entire ZIP to a folder of your choice.
-4. Open the extracted `RaksToolKit` folder and double-click `RaksToolKit.exe`. Keep the `_internal` folder alongside the executable.
+2. Download the portable Windows ZIP and its matching SHA-256 checksum file from **Assets**, not the automatically generated source-code archive.
+3. Verify that the archive hash matches the checksum (example below).
+4. Extract the entire ZIP to a dedicated, writable folder of your choice.
+5. Open the extracted `RaksToolKit` folder and double-click `RaksToolKit.exe`. Keep the `_internal` folder alongside the executable.
+
+To verify a downloaded ZIP in PowerShell, run the following in the download directory and replace the example filename with the exact downloaded version:
+
+```powershell
+$zip = ".\RaksToolKit-v1.3.0-Windows-x64.zip"
+$expected = ((Get-Content "$zip.sha256.txt" -Raw).Trim() -split '\s+')[0]
+$actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+$actual -eq $expected
+```
+
+Continue only if the result is `True`. The checksum detects a mismatch against the published file; it does not replace publisher authentication. Download both files from the official release.
 
 The portable build does not require a separate Python installation. Some maintenance features request administrator privileges. Download only from the official repository; Windows may show a security warning for an unsigned executable.
 
@@ -209,6 +263,7 @@ Some tests involving Windows symbolic links may be skipped when the required per
 | v1.0.0 | Stable release, RaksToolKit branding, and final packaging | Released |
 | v1.1.0 | AMD GPU monitoring, Network overview, Software Updates, and UI improvements | Released |
 | v1.2.0 | Expanded hardware monitoring, disk health, live graphs, ten accent colors, CPU sampling fixes, build version automation, and integrated self-updater | Released |
+| v1.3.0 | System Health, diagnostics, reports, Event Viewer, centralized elevation, and runtime/performance hardening | Implemented |
 
 ## Building a Windows Release
 
@@ -231,17 +286,18 @@ The script uses PyInstaller from the virtual environment, bundles the applicatio
 - **PyInstaller:** Windows portable build
 - **Git & GitHub:** Version control, releases, and stable release detection
 
-## Project Status
+## Project Status & Validation
 
-**Latest published stable version: v1.2.0**
+RaksToolKit is under active development. This README documents the v1.3.0 feature set. The latest published version and official portable package are listed on [GitHub Releases](https://github.com/Rakinos89/RaksToolKit/releases/latest).
 
-**Release status: Stable**
+The v1.3.0 development validation included:
 
-RaksToolKit is under active development. Version 1.2.0 introduces expanded hardware monitoring, physical disk health, rolling live graphs, additional accent colors, monitoring reliability and performance improvements, and an integrated self-updater.
+- A regression suite of 395 tests, including diagnostics, reports, privacy, event query and export behavior, health checks, updater handling, GPU caching, and UI event recovery. Windows symbolic-link tests may be skipped depending on permissions.
+- Windows x64 development build, ZIP checksum verification, extracted portable application smoke testing, administrator relaunch, and an isolated local upgrade from the v1.2.0 portable package to v1.3.0-dev with executable replacement, retained backup verification, and automatic restart.
+- Short manual performance testing on one Intel Core i9-9900K / NVIDIA RTX 2080 SUPER Windows system. The application process was observed at roughly 34–40 MB RAM and 0.1% idle Dashboard CPU in Task Manager. These point-in-time measurements are not benchmarks or guarantees, do not include all subprocess resources, and do not rule out long-duration memory growth.
+- NVIDIA monitoring verified on physical hardware. AMD monitoring passed mocked automated tests but still requires physical AMD GPU validation.
 
-The latest recorded automated test run completed with 181 passing tests, two permission-related skips, and no failures (183 tests total). An isolated end-to-end UI update from v1.2.0 to a v1.2.1 test target succeeded, including application restart, executable replacement, backup verification, and byte-for-byte preservation of settings. The updated application also correctly recognized that its installed version was newer than the published v1.1.0 release. Final production packaging, SHA-256 checksum verification, and portable application testing completed successfully.
-
-AMD GPU monitoring has passed automated tests but still requires validation on physical AMD graphics hardware. Monitoring capabilities may vary depending on hardware and driver support.
+The local update test bypassed GitHub download and the GUI Install Update button. The published release should be tested separately using the live Settings update workflow. Hardware, firmware, driver, and permission differences may affect available diagnostics.
 
 ## Disclaimer
 
