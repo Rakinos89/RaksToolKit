@@ -3,10 +3,13 @@ import csv
 import json
 import shutil
 import subprocess
+import time
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 NVIDIA_FIELDS = ('name', 'utilization.gpu', 'temperature.gpu', 'memory.used',
                  'memory.total', 'clocks.gr', 'clocks.mem', 'power.draw')
+ADAPTER_CACHE_SECONDS = 60
+ADAPTER_RETRY_SECONDS = 10
 METRIC_KEYS = ('name', 'vendor', 'utilization', 'temperature', 'vram',
                'core_clock', 'memory_clock', 'power')
 
@@ -39,7 +42,11 @@ def _adapter_names():
             creationflags=NO_WINDOW)
         if result.returncode == 0 and result.stdout.strip():
             names = json.loads(result.stdout.strip())
-            return [names] if isinstance(names, str) else [str(n) for n in names if n]
+            if isinstance(names, str):
+                names = [names]
+            if isinstance(names, list):
+                return [name.strip() for name in names
+                        if isinstance(name, str) and name.strip()]
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
         pass
     return []
@@ -106,10 +113,35 @@ def _fill_amd(info):
 
 def gpu_info():
     """Return display-ready GPU metrics; never require a vendor utility."""
-    names = _adapter_names()
+    return _metrics_for_adapters(_adapter_names())
+
+
+def _metrics_for_adapters(names):
     info = blank_gpu_info(', '.join(names) or 'Unavailable', _vendor(names))
     if info['vendor'] == 'NVIDIA':
         return _fill_nvidia(info)
     if info['vendor'] == 'AMD':
         return _fill_amd(info)
     return info
+
+
+class GPUSampler:
+    """Cache adapter identity only; used by one Gaming worker at a time."""
+
+    def __init__(self, clock=None):
+        self._clock = clock or time.monotonic
+        self._names = ()
+        self._refresh_at = None
+
+    def snapshot(self, *, force_identity=False):
+        now = self._clock()
+        if force_identity or self._refresh_at is None or now >= self._refresh_at:
+            # Cache empty/unknown detections briefly and retry automatically.
+            # Do not keep a stale identity after a failed detection.
+            self._names = tuple(_adapter_names())
+            interval = (ADAPTER_CACHE_SECONDS if _vendor(self._names) != 'Unknown'
+                        else ADAPTER_RETRY_SECONDS)
+            # Measure from completion, even if adapter enumeration was slow.
+            self._refresh_at = self._clock() + interval
+        # Always build a fresh result and query live vendor metrics.
+        return _metrics_for_adapters(self._names)
