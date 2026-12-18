@@ -37,7 +37,8 @@ from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
 from modules.hardware_format import format_system, format_volume, format_percent
-from modules.gaming import gpu_info, game_processes, power_plans, activate_power_plan, tcp_latency
+from modules.gpu_monitor import GPUSampler
+from modules.gaming import game_processes, power_plans, activate_power_plan, tcp_latency
 from modules.cleanup import locations, scan, clean
 from modules.network import flush_dns
 from modules.network_overview import get_network_overview
@@ -105,6 +106,7 @@ class RaksToolKit(ctk.CTk):
         self.selected_update_ids = set()
         self.refresh_after_selected = False
         self.gaming_busy = False
+        self.gpu_sampler = GPUSampler()
         self.gaming_plans = {}
         self.power_plan_status = ('Power plan: Ready.', 'gray70')
         self.power_plan_refresh_busy = False
@@ -1252,7 +1254,7 @@ class RaksToolKit(ctk.CTk):
         ctk.CTkButton(actions, text='Test TCP Latency',
                       command=self.start_latency_test).pack(side='left', padx=5)
         ctk.CTkButton(actions, text='Refresh Now',
-                      command=self.start_gaming_refresh).pack(side='left', padx=5)
+                      command=lambda: self.start_gaming_refresh(force_identity=True)).pack(side='left', padx=5)
         ctk.CTkLabel(scroll, text='Windows Power Plan',
                      font=('Segoe UI', 16, 'bold')).pack(pady=(14, 6))
         self.power_plan_menu = ctk.CTkOptionMenu(scroll, values=['Loading...'], width=300)
@@ -1297,17 +1299,19 @@ class RaksToolKit(ctk.CTk):
         self.gpu_core_clock_label.configure(text=f"Core clock: {gpu['core_clock']}")
         self.gpu_memory_clock_label.configure(text=f"Memory clock: {gpu['memory_clock']}")
 
-    def start_gaming_refresh(self):
+    def start_gaming_refresh(self, *, force_identity=False):
         if self.gaming_busy:
             return
         self.gaming_busy = True
         if self.current_page == 'Gaming':
             self.gaming_status.configure(text='Refreshing GPU and running games...')
-        threading.Thread(target=self.gaming_worker, daemon=True).start()
+        threading.Thread(target=self.gaming_worker,
+                         kwargs={'force_identity': force_identity}, daemon=True).start()
 
-    def gaming_worker(self):
+    def gaming_worker(self, *, force_identity=False):
         try:
-            self.events.put(('gaming_data', gpu_info(), game_processes()))
+            self.events.put(('gaming_data', self.gpu_sampler.snapshot(
+                force_identity=force_identity), game_processes()))
         except Exception as exc:
             self.events.put(('gaming_error', str(exc)))
 
