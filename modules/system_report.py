@@ -16,6 +16,7 @@ from modules.diagnostics_view import diagnostics_cards
 from modules.disk_health import disk_health_snapshot
 from modules.privacy import redact
 from modules.system_diagnostics import diagnostics_snapshot
+from modules.system_health import build_health_overview, collect_health_inputs
 
 
 # Explicit export schema, separate from the collectors. Future collector
@@ -130,19 +131,46 @@ def _storage(source, privacy_mode):
     return {'status': status, 'disks': rows}
 
 
-def build_system_report(diagnostics, storage, app_version, *, privacy_mode=True, generated_at=None):
-    """Build a JSON-compatible report from two existing collector snapshots."""
+def _update_context(count, checked_at):
+    """Only include a cached count accompanied by a valid, timezone-aware timestamp."""
+    if type(count) is not int or count < 0 or not isinstance(checked_at, str):
+        return None, None
+    try:
+        when = datetime.fromisoformat(checked_at.replace('Z', '+00:00'))
+        if when.utcoffset() is None:
+            return None, None
+        return count, when.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    except (ValueError, OverflowError):
+        return None, None
+
+
+def build_system_report(diagnostics, storage, app_version, *, privacy_mode=True, generated_at=None,
+                        space=None, critical=None, uptime_seconds=None,
+                        update_count=None, update_checked_at=None):
+    """Build a JSON-compatible report from the same raw observations as System Health."""
     if type(privacy_mode) is not bool:
         raise TypeError('privacy_mode must be a boolean')
     if generated_at is None:
         generated_at = datetime.now(timezone.utc)
     if not isinstance(generated_at, datetime) or generated_at.utcoffset() is None:
         raise ValueError('generated_at must be a timezone-aware datetime')
+    timestamp = generated_at.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    count, checked_at = _update_context(update_count, update_checked_at)
+    # Normalize the shared observations without redacting status words before classification.
+    # This never performs another hardware query or exports raw collector output.
+    health = build_health_overview(_storage(storage, False), space, critical,
+                                   _diagnostics(diagnostics, False), uptime_seconds, count)
+    health['generated_at_utc'] = timestamp
+    if checked_at is not None:
+        updates = next(check for check in health['checks'] if check['id'] == 'updates')
+        updates['data']['checked_at_utc'] = checked_at
+        updates['detail'] += f' Checked {checked_at}.'
     return {
-        'schema_version': 1,
+        'schema_version': 1,  # Additive health section; existing report fields remain compatible.
         'app_version': _text(app_version, privacy_mode) or 'Unknown',
-        'generated_at_utc': generated_at.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
+        'generated_at_utc': timestamp,
         'privacy_mode': privacy_mode,
+        'health': health,
         'diagnostics': _diagnostics(diagnostics, privacy_mode),
         'storage': _storage(storage, privacy_mode),
     }
@@ -157,13 +185,16 @@ def _collect(collector):
         return {'status': 'unavailable'}
 
 
-def collect_system_report(app_version, *, privacy_mode=True):
-    """Collect fresh data. Run in a background worker; each query can take 30s."""
+def collect_system_report(app_version, *, privacy_mode=True, update_count=None, update_checked_at=None):
+    """Collect one fresh set of observations in parallel; call outside Tk."""
     if type(privacy_mode) is not bool:
         raise TypeError('privacy_mode must be a boolean')
-    diagnostics = _collect(diagnostics_snapshot)
-    storage = _collect(disk_health_snapshot)
-    return build_system_report(diagnostics, storage, app_version, privacy_mode=privacy_mode)
+    storage, space, critical, diagnostics, uptime = collect_health_inputs(
+        disk_collector=lambda: _collect(disk_health_snapshot),
+        diagnostics_collector=lambda: _collect(diagnostics_snapshot))
+    return build_system_report(diagnostics, storage, app_version, privacy_mode=privacy_mode,
+                               space=space, critical=critical, uptime_seconds=uptime,
+                               update_count=update_count, update_checked_at=update_checked_at)
 
 
 def _display(value, suffix=''):
@@ -182,6 +213,17 @@ def format_text_report(report):
         'Read-only snapshot. Unavailable does not mean disabled or unhealthy.',
         'Hardware details may identify a system. Review before sharing.',
     ]
+    health = report.get('health')
+    if health is not None:
+        counts = health['counts']
+        lines.extend(('', 'System Health Overview', '-' * 22,
+                      f"OK: {counts['ok']} | Attention: {counts['attention']} | "
+                      f"Unknown: {counts['unknown']} | Info: {counts['info']}",
+                      'Selected read-only indicators; not an overall health score.',
+                      'Event messages are excluded; software updates use the last cached check.'))
+        status_labels = {'ok': 'OK', 'attention': 'Attention', 'unknown': 'Unknown', 'info': 'Info'}
+        for check in health['checks']:
+            lines.append(f"  [{status_labels[check['status']]}] {check['title']}: {check['detail']}")
     for title, groups, reason in diagnostics_cards(report['diagnostics']):
         lines.extend(('', title, '-' * len(title)))
         if reason:

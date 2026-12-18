@@ -39,13 +39,18 @@ def effective_report_privacy(global_privacy, selected):
     return bool(global_privacy or selected)
 
 
-def export_report_worker(events, path, version, privacy_mode, overwrite=False):
+def export_report_worker(events, path, version, privacy_mode, overwrite=False,
+                         *, update_count=None, update_checked_at=None):
     """Collect and write a fresh system report; never touch Tk in this worker."""
     try:
-        report = collect_system_report(version, privacy_mode=privacy_mode)
+        options = {'privacy_mode': privacy_mode}
+        if update_count is not None and update_checked_at is not None:
+            options.update(update_count=update_count, update_checked_at=update_checked_at)
+        report = collect_system_report(version, **options)
         write_system_report(path, report, overwrite=overwrite)
         complete = (report['diagnostics']['status'] == 'ok' and
-                    report['storage']['status'] == 'ok')
+                    report['storage']['status'] == 'ok' and
+                    report.get('health', {}).get('counts', {}).get('unknown', 0) == 0)
         status = 'saved' if complete else 'saved_partial'
     except FileExistsError:
         status = 'exists'

@@ -204,16 +204,28 @@ def _safe(collector):
         return None
 
 
+def collect_health_inputs(*, disk_collector=None, diagnostics_collector=None):
+    """Collect each source once, sharing hardware results with report exports."""
+    disk_collector = disk_collector or disk_health_snapshot
+    diagnostics_collector = diagnostics_collector or diagnostics_snapshot
+    windows = sys.platform == 'win32'
+    collectors = (
+        disk_collector,
+        _system_space if windows else lambda: None,
+        (lambda: event_log_snapshot(logs=('System', 'Application'),
+                 severity='critical', hours=CRITICAL_HOURS,
+                 limit=CRITICAL_LIMIT, privacy_mode=True)) if windows else lambda: None,
+        diagnostics_collector,
+        _uptime if windows else lambda: None,
+    )
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(_safe, collector) for collector in collectors]
+        return tuple(future.result() for future in futures)
+
+
 def health_snapshot(*, update_count=None):
     """Collect independently in parallel; call outside the GUI thread."""
     if sys.platform != 'win32':
         return build_health_overview(None, None, None, None, None, update_count)
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        collectors = (disk_health_snapshot, _system_space,
-                      lambda: event_log_snapshot(logs=('System', 'Application'),
-                          severity='critical', hours=CRITICAL_HOURS,
-                          limit=CRITICAL_LIMIT, privacy_mode=True),
-                      diagnostics_snapshot, _uptime)
-        futures = [pool.submit(_safe, collector) for collector in collectors]
-        disks, space, critical, diagnostics, uptime = (future.result() for future in futures)
+    disks, space, critical, diagnostics, uptime = collect_health_inputs()
     return build_health_overview(disks, space, critical, diagnostics, uptime, update_count)

@@ -284,7 +284,7 @@ class RaksToolKit(ctk.CTk):
             report_controls, text='Privacy-filter report')
         self.report_privacy_checkbox.pack(pady=(0, 4))
         self.report_privacy_checkbox.select()
-        ctk.CTkLabel(report_controls, text='Hardware details remain visible.',
+        ctk.CTkLabel(report_controls, text='Includes health overview. Hardware details remain visible.',
                      text_color='gray70', wraplength=250).pack(pady=(0, 4))
         report_buttons = ctk.CTkFrame(report_controls, fg_color='transparent')
         report_buttons.pack(pady=(0, 6))
@@ -405,13 +405,21 @@ class RaksToolKit(ctk.CTk):
                                          '#f08080')
             self.update_report_export_controls()
             return
+        if self.current_page != 'Diagnostics' or self.diagnostics_busy or self.report_export_busy:
+            return
+        privacy = privacy or self.privacy_mode
         self.report_export_busy = True
-        self.report_export_status = ('Collecting system and drive information...', 'gray70')
+        self.report_export_status = ('Collecting system, drive and health information...', 'gray70')
         self.update_report_export_controls()
+        checked_at = getattr(self, 'health_updates_at', None)
+        available = getattr(self, 'available_updates', None)
+        update_count = len(available) if checked_at and isinstance(available, list) else None
+        worker_options = ({'kwargs': {'update_count': update_count, 'update_checked_at': checked_at}}
+                          if update_count is not None else {})
         try:
             threading.Thread(target=export_report_worker,
                              args=(self.events, path, VERSION, privacy, overwrite),
-                             daemon=True).start()
+                             daemon=True, **worker_options).start()
         except RuntimeError:
             self.finish_report_export('failed')
 
@@ -1171,10 +1179,10 @@ class RaksToolKit(ctk.CTk):
 
     def change_privacy_mode(self):
         enabled=bool(self.privacy_switch.get())
-        if getattr(self, 'event_export_busy', False):
+        if getattr(self, 'event_export_busy', False) or getattr(self, 'report_export_busy', False):
             if self.privacy_mode: self.privacy_switch.select()
             else: self.privacy_switch.deselect()
-            messagebox.showinfo('Event export in progress', 'Wait for the export to finish before changing Privacy Mode.')
+            messagebox.showinfo('Report export in progress', 'Wait for the export to finish before changing Privacy Mode.')
             return
         try: save_privacy(enabled)
         except OSError as exc:
