@@ -1125,6 +1125,9 @@ class RaksToolKit(ctk.CTk):
         return True
 
     def close_app(self):
+        if self.running_task:
+            messagebox.showwarning('Task running', 'Wait for the current task to finish before closing.')
+            return
         if getattr(self, 'health_busy', False):
             messagebox.showinfo('Health scan in progress', 'Please wait for the health scan to finish.')
             return
@@ -1780,8 +1783,12 @@ class RaksToolKit(ctk.CTk):
         ):
             return
         task = 'Update All'
-        self.invalidate_health_updates()
         self.running_task = task
+        # A partial or failed installation can also change installed versions.
+        self.available_updates = None
+        self.selected_update_ids.clear()
+        self.invalidate_health_updates()
+        self.render_available_updates()
         self.set_maintenance_status('Installing available application updates...', '#e0b66a')
         self.update_task_buttons()
         self.append_log('\n--- Starting application upgrades (winget upgrade --all) ---')
@@ -1810,8 +1817,12 @@ class RaksToolKit(ctk.CTk):
         ):
             return
         task = 'Update Selected'
-        self.invalidate_health_updates()
         self.running_task = task
+        # A partial or failed installation can also change installed versions.
+        self.available_updates = None
+        self.selected_update_ids.clear()
+        self.invalidate_health_updates()
+        self.render_available_updates()
         self.set_maintenance_status(f'Updating {len(selected)} selected application(s)...', '#e0b66a')
         self.update_task_buttons()
         self.append_log(f'\n--- Starting {len(selected)} selected application upgrades ---')
