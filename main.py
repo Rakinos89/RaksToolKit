@@ -31,6 +31,8 @@ from modules.event_view import (LOG_CHOICES, SEVERITY_CHOICES, TIME_CHOICES, LIM
                                 event_timestamp, event_details)
 from modules.event_export import (can_export_events, effective_event_privacy, event_export_filename,
                                   event_export_path, export_event_worker, event_export_message)
+from modules.health_view import (STATUS as HEALTH_STATUS, collect_health, health_display,
+                                 unavailable_health, utc_label)
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
@@ -96,6 +98,10 @@ class RaksToolKit(ctk.CTk):
         self.task_buttons = []
         self.maintenance_tab_buttons = {}
         self.available_updates = None
+        self.health_updates_at = None
+        self.health_busy = False
+        self.health_snapshot = None
+        self.health_error = False
         self.selected_update_ids = set()
         self.refresh_after_selected = False
         self.gaming_busy = False
@@ -136,18 +142,18 @@ class RaksToolKit(ctk.CTk):
         self.sidebar = ctk.CTkFrame(self, width=205, corner_radius=0)
         self.sidebar.grid(row=0, column=0, sticky='nsew')
         self.sidebar.grid_propagate(False)
-        ctk.CTkLabel(self.sidebar, text='RaksToolKit', font=('Segoe UI', 25, 'bold')).pack(pady=(28, 4))
+        ctk.CTkLabel(self.sidebar, text='RaksToolKit', font=('Segoe UI', 25, 'bold')).pack(pady=(22, 4))
         ctk.CTkLabel(self.sidebar, text=f'v{VERSION}  •  ' + ('Administrator' if self.admin else 'Standard user'),
-                     text_color='#70c080' if self.admin else '#e0b66a').pack(pady=(0, 28))
+                     text_color='#70c080' if self.admin else '#e0b66a').pack(pady=(0, 20))
         # Reserve the footer before packing the page navigation so the
         # shared elevation control stays anchored to the bottom.
         if not self.admin:
             ctk.CTkButton(self.sidebar, text='Restart as Admin', height=39,
                           command=self.request_elevation).pack(
                               side='bottom', fill='x', padx=16, pady=(5, 16))
-        for name in ('Dashboard', 'Storage', 'Diagnostics', 'Event Viewer', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
-            ctk.CTkButton(self.sidebar, text=name, height=36,
-                          command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=4)
+        for name in ('Dashboard', 'System Health', 'Storage', 'Diagnostics', 'Event Viewer', 'Maintenance', 'Gaming', 'Network', 'Settings', 'Activity'):
+            ctk.CTkButton(self.sidebar, text=name, height=34,
+                          command=lambda n=name: self.show_page(n)).pack(fill='x', padx=16, pady=3)
 
         self.content = ctk.CTkFrame(self)
         self.content.grid(row=0, column=1, padx=15, pady=15, sticky='nsew')
@@ -169,6 +175,8 @@ class RaksToolKit(ctk.CTk):
         if page == 'Dashboard':
             self.build_dashboard()
             self.update_dashboard()
+        elif page == 'System Health':
+            self.build_health()
         elif page == 'Storage':
             self.build_storage()
         elif page == 'Diagnostics':
@@ -641,6 +649,98 @@ class RaksToolKit(ctk.CTk):
         if self.current_page == 'Settings':
             self.refresh_app_install_button()
 
+    def build_health(self):
+        ctk.CTkLabel(self.content, text='Read-only checks of selected system indicators',
+                     text_color='gray70', wraplength=330).pack(pady=(0, 5))
+        self.health_refresh_button = ctk.CTkButton(
+            self.content, text='Refresh System Health', command=self.refresh_health)
+        self.health_refresh_button.pack(pady=5)
+        self.health_status_label = ctk.CTkLabel(self.content, text='', wraplength=350)
+        self.health_status_label.pack(padx=8, pady=(2, 4))
+        summary = ctk.CTkFrame(self.content, fg_color='transparent')
+        summary.pack(pady=(0, 5))
+        self.health_summary_labels = {}
+        for status, (label, color) in HEALTH_STATUS.items():
+            widget = ctk.CTkLabel(summary, text=label + ': —', text_color=color,
+                                  font=('Segoe UI', 13, 'bold'))
+            widget.pack(side='left', padx=6)
+            self.health_summary_labels[status] = widget
+        self.health_panel = ctk.CTkScrollableFrame(self.content, fg_color='transparent')
+        self.health_panel.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        if self.health_busy:
+            self.health_refresh_button.configure(state='disabled')
+            self.health_status_label.configure(text='Checking system health...', text_color='gray70')
+        elif self.health_snapshot is None:
+            self.refresh_health()
+        else:
+            self.render_health()
+
+    def refresh_health(self):
+        if self.current_page != 'System Health' or self.health_busy:
+            return
+        self.health_busy = True
+        self.health_snapshot = None
+        self.health_error = False
+        self.health_refresh_button.configure(state='disabled')
+        self.health_status_label.configure(text='Checking system health...', text_color='gray70')
+        for status, (label, _) in HEALTH_STATUS.items():
+            self.health_summary_labels[status].configure(text=label + ': —')
+        for child in self.health_panel.winfo_children():
+            child.destroy()
+        try:
+            threading.Thread(target=collect_health, args=(self.events,), daemon=True).start()
+        except RuntimeError:
+            self.finish_health(unavailable_health(), True)
+
+    def finish_health(self, snapshot, error):
+        self.health_busy = False
+        self.health_snapshot = snapshot
+        self.health_error = error
+        if self.current_page == 'System Health':
+            self.render_health()
+
+    def render_health(self):
+        if self.current_page != 'System Health' or self.health_busy or self.health_snapshot is None:
+            return
+        self.health_refresh_button.configure(state='normal')
+        scanned = utc_label(self.health_snapshot.get('generated_at_utc')) or 'Unknown'
+        if self.health_error:
+            self.health_status_label.configure(text='Unable to complete health scan. Try refreshing.',
+                                               text_color='#f08080')
+        else:
+            self.health_status_label.configure(text=f'Last scan: {scanned}', text_color='gray70')
+        rows, counts = health_display(self.health_snapshot, self.available_updates,
+                                      self.health_updates_at)
+        for status, (label, _) in HEALTH_STATUS.items():
+            self.health_summary_labels[status].configure(text=f'{label}: {counts[status]}')
+        for child in self.health_panel.winfo_children():
+            child.destroy()
+        for row in rows:
+            card = ctk.CTkFrame(self.health_panel, corner_radius=10)
+            card.pack(fill='x', padx=4, pady=4)
+            heading = ctk.CTkFrame(card, fg_color='transparent')
+            heading.pack(fill='x', padx=10, pady=(7, 0))
+            label, color = HEALTH_STATUS[row['status']]
+            ctk.CTkLabel(heading, text=label, text_color=color,
+                         font=('Segoe UI', 13, 'bold')).pack(side='right', padx=(6, 0))
+            ctk.CTkLabel(heading, text=row['title'], font=('Segoe UI', 15, 'bold'),
+                         wraplength=230, justify='left', anchor='w').pack(side='left', fill='x', expand=True)
+            ctk.CTkLabel(card, text=row['detail'], text_color='gray80', wraplength=330,
+                         justify='left', anchor='w').pack(fill='x', padx=10, pady=(2, 7))
+            if row['id'] == 'updates':
+                ctk.CTkButton(card, text='Open Software Updates', width=165,
+                              command=self.open_health_updates).pack(anchor='w', padx=10, pady=(0, 7))
+
+    def open_health_updates(self):
+        self.current_tab = 'Software Updates'
+        self.show_page('Maintenance')
+
+    def invalidate_health_updates(self):
+        # A new check or any upgrade makes previously cached counts stale.
+        self.health_updates_at = None
+        if self.current_page == 'System Health':
+            self.render_health()
+
     def build_storage(self):
         ctk.CTkLabel(self.content, text='Physical Drive Health (read-only)',
                      text_color='gray70').pack(pady=(0, 8))
@@ -881,7 +981,8 @@ class RaksToolKit(ctk.CTk):
                                      getattr(self, 'diagnostics_busy', False),
                                      getattr(self, 'report_export_busy', False),
                                      getattr(self, 'event_view_busy', False),
-                                     getattr(self, 'event_export_busy', False))):
+                                     getattr(self, 'event_export_busy', False),
+                                     getattr(self, 'health_busy', False))):
             return 'Wait for active background tasks to finish.'
         if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
             return 'Installation requires the packaged Windows application.'
@@ -1016,6 +1117,9 @@ class RaksToolKit(ctk.CTk):
         return True
 
     def close_app(self):
+        if getattr(self, 'health_busy', False):
+            messagebox.showinfo('Health scan in progress', 'Please wait for the health scan to finish.')
+            return
         if getattr(self, 'report_export_busy', False) or getattr(self, 'event_export_busy', False):
             messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
             return
@@ -1564,6 +1668,9 @@ class RaksToolKit(ctk.CTk):
         self.activity_output.configure(state='disabled')
 
     def request_elevation(self):
+        if getattr(self, 'health_busy', False):
+            messagebox.showinfo('Health scan in progress', 'Please wait for the health scan to finish.')
+            return
         if getattr(self, 'report_export_busy', False) or getattr(self, 'event_export_busy', False):
             messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
             return
@@ -1629,6 +1736,7 @@ class RaksToolKit(ctk.CTk):
         self.set_maintenance_status('Checking for application updates...', '#e0b66a')
         self.update_task_buttons()
         self.available_updates = None
+        self.invalidate_health_updates()
         self.selected_update_ids.clear()
         self.render_available_updates()
         self.append_log('\n--- Checking available updates (winget upgrade) ---')
@@ -1664,6 +1772,7 @@ class RaksToolKit(ctk.CTk):
         ):
             return
         task = 'Update All'
+        self.invalidate_health_updates()
         self.running_task = task
         self.set_maintenance_status('Installing available application updates...', '#e0b66a')
         self.update_task_buttons()
@@ -1693,6 +1802,7 @@ class RaksToolKit(ctk.CTk):
         ):
             return
         task = 'Update Selected'
+        self.invalidate_health_updates()
         self.running_task = task
         self.set_maintenance_status(f'Updating {len(selected)} selected application(s)...', '#e0b66a')
         self.update_task_buttons()
@@ -1761,6 +1871,8 @@ class RaksToolKit(ctk.CTk):
                     _, system, volumes, error = event
                     self.dashboard_busy = False
                     self.render_dashboard(system, volumes, error)
+                elif event[0] == 'health_result':
+                    self.finish_health(event[1], event[2])
                 elif event[0] == 'storage_result':
                     self.storage_busy = False
                     self.render_storage(event[1])
@@ -1803,6 +1915,10 @@ class RaksToolKit(ctk.CTk):
                 elif event[0] == 'updates_result':
                     _, code, parsed = event
                     self.available_updates = parsed if code == 0 else None
+                    self.health_updates_at = (datetime.now(timezone.utc).isoformat()
+                                              if isinstance(self.available_updates, list) else None)
+                    if self.current_page == 'System Health':
+                        self.render_health()
                     if self.available_updates is not None:
                         valid_ids = {item[1] for item in self.available_updates}
                         self.selected_update_ids.intersection_update(valid_ids)
