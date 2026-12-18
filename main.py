@@ -1,5 +1,6 @@
 """RaksToolKit: Windows dashboard, maintenance and gaming tools."""
 import os
+from datetime import datetime, timezone
 import platform
 import queue
 import shutil
@@ -28,6 +29,8 @@ from modules.event_view import (LOG_CHOICES, SEVERITY_CHOICES, TIME_CHOICES, LIM
                                 DEFAULT_CHOICES, COLORS, query_options, collect_events,
                                 failed_snapshot, matches_privacy, event_status, event_page,
                                 event_timestamp, event_details)
+from modules.event_export import (can_export_events, effective_event_privacy, event_export_filename,
+                                  event_export_path, export_event_worker, event_export_message)
 from modules.hardware_history import HardwareHistory
 from modules.hardware_graph import HardwareGraph
 from modules.hardware_monitor import DashboardSampler
@@ -108,6 +111,8 @@ class RaksToolKit(ctk.CTk):
         self.diagnostics_busy = False
         self.diagnostics_snapshot = None
         self.event_view_busy = False
+        self.event_export_busy = False
+        self.event_export_status = ('', 'gray70')
         self.event_view_snapshot = None
         self.event_view_page = 0
         self.event_choices = DEFAULT_CHOICES
@@ -413,13 +418,28 @@ class RaksToolKit(ctk.CTk):
         self.event_filter_menus = []
         for index, choices in enumerate((LOG_CHOICES, SEVERITY_CHOICES,
                                          TIME_CHOICES, LIMIT_CHOICES)):
-            menu = ctk.CTkOptionMenu(filters, values=list(choices), width=140)
+            menu = ctk.CTkOptionMenu(filters, values=list(choices), width=140,
+                                     command=lambda _value: self.update_event_export_controls())
             menu.set(self.event_choices[index])
             menu.grid(row=index // 2, column=index % 2, padx=4, pady=3)
             self.event_filter_menus.append(menu)
+        actions = ctk.CTkFrame(self.content, fg_color='transparent')
+        actions.pack(pady=3)
         self.event_refresh_button = ctk.CTkButton(
-            self.content, text='Load Events', command=self.refresh_event_view)
-        self.event_refresh_button.pack(pady=3)
+            actions, text='Load Events', width=100, command=self.refresh_event_view)
+        self.event_refresh_button.pack(side='left', padx=3)
+        self.event_txt_button = ctk.CTkButton(
+            actions, text='Export TXT', width=90, command=lambda: self.start_event_export('txt'))
+        self.event_txt_button.pack(side='left', padx=3)
+        self.event_json_button = ctk.CTkButton(
+            actions, text='Export JSON', width=100, command=lambda: self.start_event_export('json'))
+        self.event_json_button.pack(side='left', padx=3)
+        self.event_include_messages = ctk.CTkCheckBox(
+            self.content, text='Include event messages in export')
+        self.event_include_messages.pack(pady=(2, 0))
+        self.event_include_messages.deselect()
+        self.event_export_label = ctk.CTkLabel(self.content, text='', wraplength=400, height=20)
+        self.event_export_label.pack(padx=8)
         privacy_text = ('Privacy Mode: event messages hidden.' if self.privacy_mode
                         else 'Event messages may contain private information.')
         ctk.CTkLabel(self.content, text=privacy_text, text_color='gray70',
@@ -461,11 +481,12 @@ class RaksToolKit(ctk.CTk):
         self.event_detail_box.configure(state='disabled')
 
     def refresh_event_view(self):
-        if self.current_page != 'Event Viewer' or self.event_view_busy:
+        if self.current_page != 'Event Viewer' or self.event_view_busy or self.event_export_busy:
             return
         self.event_choices = tuple(menu.get() for menu in self.event_filter_menus)
         options = query_options(self.event_choices, self.privacy_mode)
         self.event_view_busy = True
+        self.event_export_status = ('', 'gray70')
         self.event_view_snapshot = None
         self.event_view_page = 0
         self.event_status_label.configure(text='Reading Windows events...', text_color='gray70')
@@ -488,14 +509,14 @@ class RaksToolKit(ctk.CTk):
             if self.current_page == 'Event Viewer':
                 self.refresh_event_view()
             return
-        self.event_view_snapshot = snapshot
+        self.event_view_snapshot = dict(snapshot, loaded_at_utc=datetime.now(timezone.utc).isoformat())
         if self.current_page == 'Event Viewer':
             self.render_event_view()
 
     def update_event_controls(self):
         if self.current_page != 'Event Viewer':
             return
-        state = 'disabled' if self.event_view_busy else 'normal'
+        state = 'disabled' if self.event_view_busy or self.event_export_busy else 'normal'
         for control in (*self.event_filter_menus, self.event_refresh_button):
             control.configure(state=state)
         entries = (self.event_view_snapshot or {}).get('events', [])
@@ -503,6 +524,7 @@ class RaksToolKit(ctk.CTk):
         self.event_page_label.configure(text=f'Page {page + 1} / {pages}')
         self.event_prev.configure(state='normal' if not self.event_view_busy and page > 0 else 'disabled')
         self.event_next.configure(state='normal' if not self.event_view_busy and page + 1 < pages else 'disabled')
+        self.update_event_export_controls()
 
     def change_event_page(self, delta):
         if self.current_page != 'Event Viewer' or self.event_view_busy or not self.event_view_snapshot:
@@ -538,6 +560,86 @@ class RaksToolKit(ctk.CTk):
             ctk.CTkLabel(row, text=event_timestamp(entry), text_color='gray70').pack(
                 anchor='w', padx=8, pady=(0, 4))
         self.update_event_controls()
+
+    def event_export_ready(self):
+        if self.current_page != 'Event Viewer' or self.event_view_busy or self.event_export_busy:
+            return False
+        options = query_options(tuple(menu.get() for menu in self.event_filter_menus),
+                                self.privacy_mode)
+        return can_export_events(self.event_view_snapshot, options)
+
+    def update_event_export_controls(self):
+        if self.current_page != 'Event Viewer':
+            return
+        ready = self.event_export_ready()
+        state = 'normal' if ready else 'disabled'
+        self.event_txt_button.configure(state=state)
+        self.event_json_button.configure(state=state)
+        if self.privacy_mode:
+            self.event_include_messages.deselect()
+        self.event_include_messages.configure(
+            state='normal' if ready and not self.privacy_mode else 'disabled')
+        if self.event_view_snapshot is not None and not self.event_export_busy:
+            changed = tuple(menu.get() for menu in self.event_filter_menus) != self.event_choices
+        else:
+            changed = False
+        status, color = self.event_export_status
+        if changed:
+            status, color = 'Load Events to apply changed filters before export.', '#e0b66a'
+        self.event_export_label.configure(text=status, text_color=color)
+
+    def start_event_export(self, kind):
+        if not self.event_export_ready():
+            return
+        snapshot = self.event_view_snapshot
+        privacy = effective_event_privacy(self.privacy_mode,
+                                          self.event_include_messages.get(), snapshot)
+        if not privacy and not messagebox.askyesno(
+                'Include event messages?',
+                'This export can contain private information, including usernames, paths and '
+                'application data. Include full available messages in the local report?',
+                parent=self):
+            return
+        try:
+            selection = filedialog.asksaveasfilename(
+                parent=self, title='Save Event Report',
+                initialfile=event_export_filename(kind), defaultextension='.' + kind,
+                filetypes=[('Text report' if kind == 'txt' else 'JSON report', '*.' + kind)],
+                confirmoverwrite=False)
+            path = event_export_path(selection, kind)
+            if path is None:
+                return
+            overwrite = path.exists()
+            if overwrite and not messagebox.askyesno(
+                    'Replace existing report?', 'A file already exists at the selected location. Replace it?',
+                    parent=self):
+                return
+        except (TclError, OSError, ValueError):
+            self.event_export_status = ('Unable to select a report file. Check the filename and location.',
+                                        '#f08080')
+            self.update_event_export_controls()
+            return
+        # Recheck after modal dialogs, which can run the Tk event loop.
+        if not self.event_export_ready() or snapshot is not self.event_view_snapshot:
+            return
+        privacy = privacy or effective_event_privacy(self.privacy_mode,
+                                                      self.event_include_messages.get(), snapshot)
+        self.event_export_busy = True
+        self.event_export_status = ('Saving event report...', 'gray70')
+        self.update_event_controls()
+        try:
+            threading.Thread(target=export_event_worker,
+                             args=(self.events, path, snapshot, VERSION, privacy, overwrite),
+                             daemon=True).start()
+        except RuntimeError:
+            self.finish_event_export('failed')
+
+    def finish_event_export(self, status):
+        self.event_export_busy = False
+        self.event_export_status = event_export_message(status)
+        self.update_event_controls()
+        if self.current_page == 'Settings':
+            self.refresh_app_install_button()
 
     def build_storage(self):
         ctk.CTkLabel(self.content, text='Physical Drive Health (read-only)',
@@ -778,7 +880,8 @@ class RaksToolKit(ctk.CTk):
                                      self.network_refreshing,
                                      getattr(self, 'diagnostics_busy', False),
                                      getattr(self, 'report_export_busy', False),
-                                     getattr(self, 'event_view_busy', False))):
+                                     getattr(self, 'event_view_busy', False),
+                                     getattr(self, 'event_export_busy', False))):
             return 'Wait for active background tasks to finish.'
         if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
             return 'Installation requires the packaged Windows application.'
@@ -913,7 +1016,7 @@ class RaksToolKit(ctk.CTk):
         return True
 
     def close_app(self):
-        if getattr(self, 'report_export_busy', False):
+        if getattr(self, 'report_export_busy', False) or getattr(self, 'event_export_busy', False):
             messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
             return
         if self.app_download_busy:
@@ -964,6 +1067,11 @@ class RaksToolKit(ctk.CTk):
 
     def change_privacy_mode(self):
         enabled=bool(self.privacy_switch.get())
+        if getattr(self, 'event_export_busy', False):
+            if self.privacy_mode: self.privacy_switch.select()
+            else: self.privacy_switch.deselect()
+            messagebox.showinfo('Event export in progress', 'Wait for the export to finish before changing Privacy Mode.')
+            return
         try: save_privacy(enabled)
         except OSError as exc:
             messagebox.showerror('Could not save setting',str(exc))
@@ -1456,7 +1564,7 @@ class RaksToolKit(ctk.CTk):
         self.activity_output.configure(state='disabled')
 
     def request_elevation(self):
-        if getattr(self, 'report_export_busy', False):
+        if getattr(self, 'report_export_busy', False) or getattr(self, 'event_export_busy', False):
             messagebox.showinfo('Report export in progress', 'Please wait for the report export to finish.')
             return
         if self.app_download_busy:
@@ -1660,6 +1768,8 @@ class RaksToolKit(ctk.CTk):
                     self.finish_diagnostics(event[1])
                 elif event[0] == 'event_view_result':
                     self.finish_event_view(event[1], event[2])
+                elif event[0] == 'event_export_result':
+                    self.finish_event_export(event[1])
                 elif event[0] == 'report_export_result':
                     self.finish_report_export(event[1])
                 elif event[0] == 'network_overview_result':
